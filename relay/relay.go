@@ -248,6 +248,8 @@ func (r *Relay) serve(s net.Conn) {
 		r.control(s)
 	case protocol.KindConnect:
 		r.connect(s, open)
+	case protocol.KindKafka:
+		r.kafka(s, open)
 	}
 }
 

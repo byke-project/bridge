@@ -14,7 +14,8 @@
 //
 // Then the WebSocket carries a yamux session. The gateway opens a stream per connection it wants: a header line
 // (Open) naming the target, the relay's answer line (Opened), then the bytes both ways. The relay reaches only what
-// its own allow list names, whatever the gateway asks.
+// its own allow list names, whatever the gateway asks. A kafka stream (since v0.2.0) carries one call and its answer
+// instead of bytes: the relay sends or reads the messages itself.
 package protocol
 
 import (
@@ -165,7 +166,70 @@ const (
 	KindConnect = "connect"
 	// KindControl carries the gateway's messages to the relay (a renewed certificate).
 	KindControl = "control"
+	// KindKafka asks the relay to send Kafka messages, or read them, itself (Kafka's clients can't go through a
+	// tunnel): after Opened, the stream carries one KafkaCall line and the relay's one KafkaAnswer line. Since v0.2.0.
+	KindKafka = "kafka"
 )
+
+// KafkaCall is what a kafka stream asks of the relay: messages sent to a topic, or a topic read.
+type KafkaCall struct {
+	// Op is "send" or "read".
+	Op string `json:"op"`
+	// Brokers are the cluster's bootstrap brokers, host:port (each, and every broker the cluster names, must be in the
+	// relay's allow list).
+	Brokers  []string       `json:"brokers"`
+	Topic    string         `json:"topic"`
+	Messages []KafkaMessage `json:"messages,omitempty"`
+	Read     *KafkaRead     `json:"read,omitempty"`
+	SignIn   KafkaSignIn    `json:"sign_in"`
+	// TLS: whether to speak TLS to the brokers, and the authority (PEM) their certificates chain to ("": the system's).
+	TLS       bool   `json:"tls"`
+	CA        string `json:"ca,omitempty"`
+	TimeoutMs int    `json:"timeout_ms"`
+}
+
+// KafkaMessage is one message sent or read; key and value as their bytes (null: none).
+type KafkaMessage struct {
+	Partition   int32             `json:"partition,omitempty"`
+	Offset      int64             `json:"offset,omitempty"`
+	TimestampMs int64             `json:"timestamp_ms,omitempty"`
+	Key         []byte            `json:"key"`
+	Value       []byte            `json:"value"`
+	Headers     map[string][]byte `json:"headers,omitempty"`
+}
+
+// KafkaRead is a read: a consumer group's next messages (from its committed offsets, or From), or a replay of one
+// partition from an offset.
+type KafkaRead struct {
+	Group     string `json:"group,omitempty"`
+	From      string `json:"from,omitempty"`
+	Partition *int32 `json:"partition,omitempty"`
+	Offset    *int64 `json:"offset,omitempty"`
+	Max       int    `json:"max_messages"`
+	WaitMs    int    `json:"max_wait_ms"`
+	Commit    bool   `json:"commit"`
+}
+
+// KafkaSignIn is how the relay signs in: SASL (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER with a token), and a
+// client certificate (PEM) for mutual TLS.
+type KafkaSignIn struct {
+	Mechanism   string            `json:"mechanism,omitempty"`
+	Username    string            `json:"username,omitempty"`
+	Password    string            `json:"password,omitempty"`
+	Token       string            `json:"token,omitempty"`
+	Extensions  map[string]string `json:"extensions,omitempty"`
+	Certificate string            `json:"certificate,omitempty"`
+	Key         string            `json:"key,omitempty"`
+}
+
+// KafkaAnswer is the relay's answer: OK and the messages (sent: where each went; read: what was read), or why not.
+type KafkaAnswer struct {
+	OK       bool           `json:"ok"`
+	Code     string         `json:"code,omitempty"`
+	Error    string         `json:"error,omitempty"`
+	Topic    string         `json:"topic,omitempty"`
+	Messages []KafkaMessage `json:"messages,omitempty"`
+}
 
 // Open is the first line the gateway writes on a stream.
 type Open struct {
