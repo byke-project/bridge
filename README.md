@@ -45,6 +45,11 @@ byke checks its own list too, the targets registered on the Bridges page. A call
   TLS.
 - **What it carries.** Bytes. A call to an `https://` service stays encrypted from byke to that service, so the relay
   sees only where it goes and how much. A call to an `http://` service passes through it as it is.
+- **Kafka (since v0.2.0).** Kafka's clients can't go through a tunnel, so for a Kafka call the relay is the client: byke
+  hands it the messages to send (or the read to make) with the cluster's sign-in, and the relay answers what it sent or
+  read. Every broker it dials, the bootstrap ones and every one the cluster names, must be in its list. Allow each
+  broker's `host:port` (or a `*.suffix:port` / network rule that covers them). It speaks TLS to the brokers when the
+  connector names the cluster's certificate authority (`server.tls.ca`), and plain Kafka otherwise.
 - **Its log.** Every connection, allowed or refused, is written to its log as one JSON line: the call's id, the
   target, the address, the bytes each way, how long it took and how it ended. Set `BYKE_BRIDGE_LOG_FILE` to keep a copy
   in a file. byke keeps the same record on its side, on the bridge's page.
