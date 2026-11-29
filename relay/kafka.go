@@ -92,8 +92,10 @@ func (r *Relay) kafkaCall(ctx context.Context, call protocol.KafkaCall) protocol
 		return r.kafkaSend(ctx, call, opts)
 	case "read":
 		return r.kafkaRead(ctx, call, opts)
+	case "commit":
+		return r.kafkaCommit(ctx, call, opts)
 	}
-	return failed("invalid_request", "op is send or read")
+	return failed("invalid_request", "op is send, read or commit")
 }
 
 // kafkaOptions are the client's: the brokers, a dialer held to the allow list, TLS, and the sign-in.
@@ -311,6 +313,39 @@ func (r *Relay) kafkaRead(ctx context.Context, call protocol.KafkaCall, opts []k
 		if err != nil {
 			return kafkaFailure(err)
 		}
+	}
+	return out
+}
+
+// kafkaCommit moves a group's offsets (a read made with commit false, committed once its messages are taken care of).
+func (r *Relay) kafkaCommit(ctx context.Context, call protocol.KafkaCall, opts []kgo.Opt) protocol.KafkaAnswer {
+	c := call.Commit
+	if c == nil || c.Group == "" {
+		return failed("invalid_request", "a commit names its consumer group and its offsets")
+	}
+	cl, err := kgo.NewClient(opts...)
+	if err != nil {
+		return failed("invalid_request", err.Error())
+	}
+	defer cl.Close()
+	if a, bad := ping(ctx, cl); bad {
+		return a
+	}
+	out := protocol.KafkaAnswer{OK: true, Topic: call.Topic}
+	if len(c.Offsets) == 0 {
+		return out
+	}
+	offsets := kadm.Offsets{}
+	for _, o := range c.Offsets {
+		offsets.Add(kadm.Offset{Topic: call.Topic, Partition: o.Partition, At: o.Offset, LeaderEpoch: -1})
+		out.Messages = append(out.Messages, protocol.KafkaMessage{Partition: o.Partition, Offset: o.Offset})
+	}
+	resp, err := kadm.NewClient(cl).CommitOffsets(ctx, c.Group, offsets)
+	if err == nil {
+		err = resp.Error()
+	}
+	if err != nil {
+		return kafkaFailure(err)
 	}
 	return out
 }
