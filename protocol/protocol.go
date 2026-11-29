@@ -173,7 +173,7 @@ const (
 
 // KafkaCall is what a kafka stream asks of the relay: messages sent to a topic, or a topic read.
 type KafkaCall struct {
-	// Op is "send" or "read".
+	// Op is "send", "read" or "commit".
 	Op string `json:"op"`
 	// Brokers are the cluster's bootstrap brokers, host:port (each, and every broker the cluster names, must be in the
 	// relay's allow list).
@@ -181,6 +181,7 @@ type KafkaCall struct {
 	Topic    string         `json:"topic"`
 	Messages []KafkaMessage `json:"messages,omitempty"`
 	Read     *KafkaRead     `json:"read,omitempty"`
+	Commit   *KafkaCommit   `json:"commit,omitempty"`
 	SignIn   KafkaSignIn    `json:"sign_in"`
 	// TLS: whether to speak TLS to the brokers, and the authority (PEM) their certificates chain to ("": the system's).
 	TLS       bool   `json:"tls"`
@@ -208,6 +209,18 @@ type KafkaRead struct {
 	Max       int    `json:"max_messages"`
 	WaitMs    int    `json:"max_wait_ms"`
 	Commit    bool   `json:"commit"`
+}
+
+// KafkaCommit moves a consumer group's offsets: each the next offset to read in its partition, as Kafka commits it.
+type KafkaCommit struct {
+	Group   string        `json:"group"`
+	Offsets []KafkaOffset `json:"offsets"`
+}
+
+// KafkaOffset is a partition's offset.
+type KafkaOffset struct {
+	Partition int32 `json:"partition"`
+	Offset    int64 `json:"offset"`
 }
 
 // KafkaSignIn is how the relay signs in: SASL (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER with a token), and a

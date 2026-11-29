@@ -57,6 +57,22 @@ func TestKafkaSendAndReadInAGroup(t *testing.T) {
 	if !second.OK || len(second.Messages) != 1 || string(second.Messages[0].Value) != "3" {
 		t.Fatalf("second read (after the commit): %+v", second)
 	}
+	// A peek (commit false), then a commit of what it read: the next group read starts after it.
+	peek := r.kafkaCall(ctx, protocol.KafkaCall{Op: "read", Brokers: brokers, Topic: "orders",
+		Read: &protocol.KafkaRead{Group: "byke-2", From: "earliest", Max: 2, WaitMs: 2000}})
+	if !peek.OK || len(peek.Messages) != 2 {
+		t.Fatalf("peek: %+v", peek)
+	}
+	done := r.kafkaCall(ctx, protocol.KafkaCall{Op: "commit", Brokers: brokers, Topic: "orders",
+		Commit: &protocol.KafkaCommit{Group: "byke-2", Offsets: []protocol.KafkaOffset{{Partition: 0, Offset: peek.Messages[1].Offset + 1}}}})
+	if !done.OK || len(done.Messages) != 1 {
+		t.Fatalf("commit: %+v", done)
+	}
+	after := r.kafkaCall(ctx, protocol.KafkaCall{Op: "read", Brokers: brokers, Topic: "orders",
+		Read: &protocol.KafkaRead{Group: "byke-2", From: "earliest", Max: 10, WaitMs: 2000}})
+	if !after.OK || len(after.Messages) != 1 || string(after.Messages[0].Value) != "3" {
+		t.Fatalf("after the commit: %+v", after)
+	}
 	replay := r.kafkaCall(ctx, protocol.KafkaCall{Op: "read", Brokers: brokers, Topic: "orders",
 		Read: &protocol.KafkaRead{Partition: ptr(int32(0)), Offset: ptr(int64(1)), Max: 1, WaitMs: 2000}})
 	if !replay.OK || len(replay.Messages) != 1 || string(replay.Messages[0].Key) != "b" {
