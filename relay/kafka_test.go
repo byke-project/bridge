@@ -73,6 +73,21 @@ func TestKafkaSendAndReadInAGroup(t *testing.T) {
 	if !after.OK || len(after.Messages) != 1 || string(after.Messages[0].Value) != "3" {
 		t.Fatalf("after the commit: %+v", after)
 	}
+	// A new group read at latest with nothing new is anchored at the end: a message written after it is the next read's.
+	empty := r.kafkaCall(ctx, protocol.KafkaCall{Op: "read", Brokers: brokers, Topic: "orders",
+		Read: &protocol.KafkaRead{Group: "byke-latest", From: "latest", Max: 10, WaitMs: 300}})
+	if !empty.OK || len(empty.Messages) != 0 {
+		t.Fatalf("an empty read: %+v", empty)
+	}
+	if sent := r.kafkaCall(ctx, protocol.KafkaCall{Op: "send", Brokers: brokers, Topic: "orders",
+		Messages: []protocol.KafkaMessage{{Value: []byte("between reads")}}}); !sent.OK {
+		t.Fatalf("send: %+v", sent)
+	}
+	next := r.kafkaCall(ctx, protocol.KafkaCall{Op: "read", Brokers: brokers, Topic: "orders",
+		Read: &protocol.KafkaRead{Group: "byke-latest", From: "latest", Max: 10, WaitMs: 2000}})
+	if !next.OK || len(next.Messages) != 1 || string(next.Messages[0].Value) != "between reads" {
+		t.Fatalf("the message between two reads: %+v", next)
+	}
 	replay := r.kafkaCall(ctx, protocol.KafkaCall{Op: "read", Brokers: brokers, Topic: "orders",
 		Read: &protocol.KafkaRead{Partition: ptr(int32(0)), Offset: ptr(int64(1)), Max: 1, WaitMs: 2000}})
 	if !replay.OK || len(replay.Messages) != 1 || string(replay.Messages[0].Key) != "b" {

@@ -248,13 +248,41 @@ func (r *Relay) kafkaRead(ctx context.Context, call protocol.KafkaCall, opts []k
 		if err != nil && !errors.Is(err, kerr.GroupIDNotFound) {
 			return kafkaFailure(err)
 		}
+		var none []int32
 		for p := range td.Partitions {
 			if o, ok := committed.Lookup(call.Topic, p); ok && o.Err == nil && o.At >= 0 {
 				start[p] = kgo.NewOffset().At(o.At)
-			} else if rd.From == "earliest" {
-				start[p] = kgo.NewOffset().AtStart()
 			} else {
-				start[p] = kgo.NewOffset().AtEnd()
+				none = append(none, p)
+			}
+		}
+		if len(none) > 0 {
+			// A group with no offset yet for a partition is anchored where this read starts, committed now: a later read
+			// (a trigger's next, after a peek) starts there, not at a later end.
+			var listed kadm.ListedOffsets
+			if rd.From == "earliest" {
+				listed, err = adm.ListStartOffsets(ctx, call.Topic)
+			} else {
+				listed, err = adm.ListEndOffsets(ctx, call.Topic)
+			}
+			if err != nil {
+				return kafkaFailure(err)
+			}
+			anchor := kadm.Offsets{}
+			for _, p := range none {
+				lo, ok := listed.Lookup(call.Topic, p)
+				if !ok || lo.Err != nil {
+					return failed("kafka_failed", fmt.Sprintf("the cluster did not say where partition %d starts or ends", p))
+				}
+				start[p] = kgo.NewOffset().At(lo.Offset)
+				anchor.Add(kadm.Offset{Topic: call.Topic, Partition: p, At: lo.Offset, LeaderEpoch: -1})
+			}
+			resp, err := adm.CommitOffsets(ctx, rd.Group, anchor)
+			if err == nil {
+				err = resp.Error()
+			}
+			if err != nil {
+				return kafkaFailure(err)
 			}
 		}
 	default:
