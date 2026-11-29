@@ -88,6 +88,10 @@ func TestKafkaSendAndReadInAGroup(t *testing.T) {
 	if !next.OK || len(next.Messages) != 1 || string(next.Messages[0].Value) != "between reads" {
 		t.Fatalf("the message between two reads: %+v", next)
 	}
+	// The calls above kept their clients: one for the cluster, a consumer per topic and group (not one per call).
+	if n := len(r.clients().kept); n < 2 || n > 4 {
+		t.Fatalf("kept clients: %d", n)
+	}
 	replay := r.kafkaCall(ctx, protocol.KafkaCall{Op: "read", Brokers: brokers, Topic: "orders",
 		Read: &protocol.KafkaRead{Partition: ptr(int32(0)), Offset: ptr(int64(1)), Max: 1, WaitMs: 2000}})
 	if !replay.OK || len(replay.Messages) != 1 || string(replay.Messages[0].Key) != "b" {

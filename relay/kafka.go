@@ -176,13 +176,17 @@ func (r *Relay) kafkaSend(ctx context.Context, call protocol.KafkaCall, opts []k
 		return failed("invalid_request", fmt.Sprintf("a send has 1 to %d messages", maxKafkaMessages))
 	}
 	// As Kafka's Java producer (byke's direct sends): a topic the cluster creates on first use is created.
-	cl, err := kgo.NewClient(append(opts, kgo.AllowAutoTopicCreation())...)
+	key := kafkaKey(call) + "|p"
+	kc, fresh, err := r.clients().client(key, append(opts, kgo.AllowAutoTopicCreation()))
 	if err != nil {
 		return failed("invalid_request", err.Error())
 	}
-	defer cl.Close()
-	if a, bad := ping(ctx, cl); bad {
-		return a
+	cl := kc.cl
+	if fresh {
+		if a, bad := ping(ctx, cl); bad {
+			r.clients().drop(key)
+			return a
+		}
 	}
 	records := make([]*kgo.Record, 0, len(call.Messages))
 	for _, m := range call.Messages {
@@ -196,7 +200,7 @@ func (r *Relay) kafkaSend(ctx context.Context, call protocol.KafkaCall, opts []k
 	out := protocol.KafkaAnswer{OK: true, Topic: call.Topic}
 	for _, res := range results {
 		if res.Err != nil {
-			return kafkaFailure(res.Err)
+			return r.dropOn(key, kafkaFailure(res.Err))
 		}
 		out.Messages = append(out.Messages, protocol.KafkaMessage{Partition: res.Record.Partition, Offset: res.Record.Offset,
 			TimestampMs: res.Record.Timestamp.UnixMilli()})
@@ -219,15 +223,18 @@ func (r *Relay) kafkaRead(ctx context.Context, call protocol.KafkaCall, opts []k
 	if wait < 300*time.Millisecond {
 		wait = 300 * time.Millisecond
 	}
-	admin, err := kgo.NewClient(opts...)
+	adminKey := kafkaKey(call) + "|p"
+	kc, fresh, err := r.clients().client(adminKey, append(opts, kgo.AllowAutoTopicCreation()))
 	if err != nil {
 		return failed("invalid_request", err.Error())
 	}
-	defer admin.Close()
-	if a, bad := ping(ctx, admin); bad {
-		return a
+	if fresh {
+		if a, bad := ping(ctx, kc.cl); bad {
+			r.clients().drop(adminKey)
+			return a
+		}
 	}
-	adm := kadm.NewClient(admin)
+	adm := kadm.NewClient(kc.cl)
 	topics, err := adm.ListTopics(ctx, call.Topic)
 	if err != nil {
 		return kafkaFailure(err)
@@ -288,11 +295,39 @@ func (r *Relay) kafkaRead(ctx context.Context, call protocol.KafkaCall, opts []k
 	default:
 		return failed("invalid_request", "a read names its group, or a partition and offset")
 	}
-	consumer, err := kgo.NewClient(append(opts, kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{call.Topic: start}))...)
+	// The consumer of this cluster, topic and group (or replay), kept: moved to this read's offsets, one read at a time.
+	who := rd.Group
+	if who == "" {
+		who = "~replay"
+	}
+	consumerKey := kafkaKey(call) + "|c|" + call.Topic + "|" + who
+	cc, cfresh, err := r.clients().client(consumerKey, append(opts, kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{call.Topic: start})))
 	if err != nil {
 		return failed("invalid_request", err.Error())
 	}
-	defer consumer.Close()
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	consumer := cc.cl
+	if cfresh {
+		for p := range start {
+			cc.consuming[p] = true
+		}
+	} else {
+		// Every partition it consumed is let go (what it had fetched past the last read is dropped) and taken again at
+		// this read's offsets.
+		var gone []int32
+		for p := range cc.consuming {
+			gone = append(gone, p)
+		}
+		if len(gone) > 0 {
+			consumer.RemoveConsumePartitions(map[string][]int32{call.Topic: gone})
+		}
+		consumer.AddConsumePartitions(map[string]map[int32]kgo.Offset{call.Topic: start})
+		cc.consuming = map[int32]bool{}
+		for p := range start {
+			cc.consuming[p] = true
+		}
+	}
 	out := protocol.KafkaAnswer{OK: true, Topic: call.Topic}
 	next := map[int32]int64{}
 	bytes := 0
@@ -302,7 +337,8 @@ func (r *Relay) kafkaRead(ctx context.Context, call protocol.KafkaCall, opts []k
 		fetches := consumer.PollRecords(pctx, rd.Max-len(out.Messages))
 		pcancel()
 		if err := fetchError(fetches); err != nil {
-			return kafkaFailure(err)
+			r.clients().drop(consumerKey)
+			return r.dropOn(adminKey, kafkaFailure(err))
 		}
 		full := false
 		fetches.EachRecord(func(rec *kgo.Record) {
@@ -351,13 +387,17 @@ func (r *Relay) kafkaCommit(ctx context.Context, call protocol.KafkaCall, opts [
 	if c == nil || c.Group == "" {
 		return failed("invalid_request", "a commit names its consumer group and its offsets")
 	}
-	cl, err := kgo.NewClient(opts...)
+	key := kafkaKey(call) + "|p"
+	kc, fresh, err := r.clients().client(key, append(opts, kgo.AllowAutoTopicCreation()))
 	if err != nil {
 		return failed("invalid_request", err.Error())
 	}
-	defer cl.Close()
-	if a, bad := ping(ctx, cl); bad {
-		return a
+	cl := kc.cl
+	if fresh {
+		if a, bad := ping(ctx, cl); bad {
+			r.clients().drop(key)
+			return a
+		}
 	}
 	out := protocol.KafkaAnswer{OK: true, Topic: call.Topic}
 	if len(c.Offsets) == 0 {
@@ -376,6 +416,15 @@ func (r *Relay) kafkaCommit(ctx context.Context, call protocol.KafkaCall, opts [
 		return kafkaFailure(err)
 	}
 	return out
+}
+
+// dropOn forgets key's kept client when a's failure says it would fail again as it is (its sign-in, its TLS): it is
+// made anew, signing in again, next time.
+func (r *Relay) dropOn(key string, a protocol.KafkaAnswer) protocol.KafkaAnswer {
+	if a.Code == "kafka_auth_failed" || a.Code == "kafka_tls_failed" {
+		r.clients().drop(key)
+	}
+	return a
 }
 
 // ping reaches the cluster once (connecting signs in), so a refused sign-in or TLS is said at once, not retried until

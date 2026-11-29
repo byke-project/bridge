@@ -70,6 +70,10 @@ type Relay struct {
 	cert *protocol.Certificate
 
 	connected atomic.Bool
+
+	// Kafka clients kept between calls (kafka_clients.go).
+	kafkaOnce sync.Once
+	kafkaKept *kafkaClients
 }
 
 // New reads (or makes) the relay's key and certificate in cfg.StateDir and checks its allow list.
