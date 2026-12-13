@@ -44,13 +44,25 @@ func main() {
 			rules = append(rules, a)
 		}
 	}
-	if len(rules) == 0 {
-		log.Warn("its allow list is empty: it will refuse every connection (set --allow or BYKE_BRIDGE_ALLOW)")
-	}
-	r, err := relay.New(relay.Config{Server: *server, Token: *token, StateDir: *state, Allow: rules, Version: version, Log: log})
+	// Credentials only from the environment (BYKE_BRIDGE_SECRETS and BYKE_BRIDGE_SECRET_<NAME>…, README.md).
+	secrets, err := relay.SecretsFromEnv(os.Getenv, os.ReadFile)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "byke-bridge:", err)
 		os.Exit(2)
+	}
+	if len(rules) == 0 && len(secrets) == 0 {
+		log.Warn("its allow list is empty: it will refuse every connection (set --allow or BYKE_BRIDGE_ALLOW)")
+	}
+	r, err := relay.New(relay.Config{Server: *server, Token: *token, StateDir: *state, Allow: rules, Version: version, Log: log,
+		Secrets: secrets})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "byke-bridge:", err)
+		os.Exit(2)
+	}
+	for _, s := range r.Secrets() {
+		// Names, hosts and limits; never a value.
+		log.Info("credential held", "name", s.Name, "hosts", s.Hosts, "paths", s.Paths, "rpm", s.RPM, "models", s.Models,
+			"tokens_per_day", s.TokensPerDay)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

@@ -50,6 +50,8 @@ type Config struct {
 	DialTimeout time.Duration
 	// HTTPClient dials the gateway (its transport honours HTTPS_PROXY); nil: one that does.
 	HTTPClient *http.Client
+	// Secrets are the credentials it holds for http calls (since v0.3.0): SecretsFromEnv reads them.
+	Secrets []Secret
 }
 
 // ErrNotEnrolled is a relay with neither a certificate nor a token.
@@ -74,6 +76,15 @@ type Relay struct {
 	// Kafka clients kept between calls (kafka_clients.go).
 	kafkaOnce sync.Once
 	kafkaKept *kafkaClients
+
+	// The credentials it holds, their tokens today, and the transports its http calls use (http.go).
+	secrets     map[string]*heldSecret
+	secretInfos []protocol.SecretInfo
+	usage       *usageBook
+	now         func() time.Time
+	maxAnswer   int64
+	httpMu      sync.Mutex
+	transports  map[string]*http.Transport
 }
 
 // New reads (or makes) the relay's key and certificate in cfg.StateDir and checks its allow list.
@@ -91,6 +102,10 @@ func New(cfg Config) (*Relay, error) {
 	if err != nil {
 		return nil, err
 	}
+	held, infos, err := compileSecrets(cfg.Secrets)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("its state directory: %w", err)
 	}
@@ -98,7 +113,12 @@ func New(cfg Config) (*Relay, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &Relay{cfg: cfg, allow: rules, key: key}
+	usage, err := openUsage(filepath.Join(cfg.StateDir, "token-usage.json"))
+	if err != nil {
+		return nil, err
+	}
+	r := &Relay{cfg: cfg, allow: rules, key: key, secrets: held, secretInfos: infos, usage: usage, now: time.Now,
+		maxAnswer: protocol.MaxHTTPAnswerBody, transports: map[string]*http.Transport{}}
 	if b, err := os.ReadFile(filepath.Join(cfg.StateDir, "certificate.json")); err == nil {
 		var c protocol.Certificate
 		if json.Unmarshal(b, &c) == nil && string(c.PublicKey) == string(key.Public().(ed25519.PublicKey)) {
@@ -110,6 +130,9 @@ func New(cfg Config) (*Relay, error) {
 	}
 	return r, nil
 }
+
+// Secrets describes the credentials the relay holds: names, hosts and limits, never values.
+func (r *Relay) Secrets() []protocol.SecretInfo { return r.secretInfos }
 
 // Connected says whether the relay holds a session with the gateway now.
 func (r *Relay) Connected() bool { return r.connected.Load() }
@@ -185,7 +208,7 @@ func (r *Relay) handshake(ctx context.Context, c *websocket.Conn) error {
 		return fmt.Errorf("the gateway's challenge: %v", errOr(err, "not a challenge"))
 	}
 	proof := protocol.Prove(r.key, ch.Nonce)
-	info := protocol.Relay{Version: r.cfg.Version, Hostname: hostname(), Allow: r.cfg.Allow}
+	info := protocol.Relay{Version: r.cfg.Version, Hostname: hostname(), Allow: r.cfg.Allow, Secrets: r.secretInfos}
 	var msg any
 	if r.cert != nil {
 		msg = protocol.Hello{Type: protocol.TypeHello, Certificate: *r.cert, Proof: proof, Relay: info}
@@ -254,6 +277,8 @@ func (r *Relay) serve(s net.Conn) {
 		r.connect(s, open)
 	case protocol.KindKafka:
 		r.kafka(s, open)
+	case protocol.KindHTTP:
+		r.httpStream(s, open)
 	}
 }
 

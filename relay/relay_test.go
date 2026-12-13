@@ -33,6 +33,7 @@ type fakeGateway struct {
 	sessions chan *yamux.Session
 	mu       sync.Mutex
 	seen     []string // enroll, hello, refused
+	raws     [][]byte // each enroll or hello as the relay sent it
 }
 
 func newFakeGateway(t *testing.T) (*fakeGateway, *httptest.Server) {
@@ -61,6 +62,9 @@ func (g *fakeGateway) handle(w http.ResponseWriter, r *http.Request) {
 	if wsjson.Read(ctx, c, &raw) != nil {
 		return
 	}
+	g.mu.Lock()
+	g.raws = append(g.raws, raw)
+	g.mu.Unlock()
 	issuers := map[string]ed25519.PublicKey{"k1": g.key.Public().(ed25519.PublicKey)}
 	var cert protocol.Certificate
 	switch protocol.TypeOf(raw) {

@@ -217,8 +217,10 @@ type HTTPCall struct {
 
 // HTTPAnswer is the relay's answer, its body following the line (BodyLength bytes). Refused: the relay's own check
 // turned the call away (Code: not_allowed, unknown_secret, secret_host, secret_path, rate_limited, model_not_allowed,
-// token_cap; Error says why in plain words) and no request was sent. Code unreachable / timeout / too_large: the
-// request failed on the way. Every credential value the answer carried is replaced by [bridge.NAME].
+// token_cap; invalid_request for a call that can't be made, too_large for a body over MaxHTTPBody; Error says why in
+// plain words) and no request was sent. Code unreachable / timeout / too_large: the request failed on the way;
+// encoded_answer: a call carrying a credential was answered in an encoding the relay can't read to scrub, so not
+// passed on. Every credential value the answer carried is replaced by [bridge.NAME].
 type HTTPAnswer struct {
 	Status     int         `json:"status,omitempty"`
 	Headers    [][2]string `json:"headers,omitempty"`
