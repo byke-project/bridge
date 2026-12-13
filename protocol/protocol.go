@@ -60,6 +60,24 @@ type Relay struct {
 	Version  string   `json:"version"`
 	Hostname string   `json:"hostname,omitempty"`
 	Allow    []string `json:"allow,omitempty"`
+	// Secrets are the credentials the relay holds (since v0.3.0): their names, hosts and limits, never their values.
+	Secrets []SecretInfo `json:"secrets,omitempty"`
+}
+
+// SecretInfo describes one credential a relay holds, never its value.
+type SecretInfo struct {
+	// Name is what a call names it by: {{bridge.NAME}}.
+	Name string `json:"name"`
+	// Hosts are the only host:port it is ever sent to.
+	Hosts []string `json:"hosts"`
+	// Paths, when set, narrow it to these methods and paths ("POST /v1/chat/completions").
+	Paths []string `json:"paths,omitempty"`
+	// RPM is its requests per minute.
+	RPM int `json:"rpm"`
+	// Models, when set, are the only models a JSON body may name (LLM-aware).
+	Models []string `json:"models,omitempty"`
+	// TokensPerDay, when set, caps the tokens its answers' usage may total in a UTC day (LLM-aware).
+	TokensPerDay int64 `json:"tokens_per_day,omitempty"`
 }
 
 // Enroll is a new relay's answer: the one-time token from the Bridges page, its new public key, and its proof.
@@ -169,7 +187,52 @@ const (
 	// KindKafka asks the relay to send Kafka messages, or read them, itself (Kafka's clients can't go through a
 	// tunnel): after Opened, the stream carries one KafkaCall line and the relay's one KafkaAnswer line. Since v0.2.0.
 	KindKafka = "kafka"
+	// KindHTTP asks the relay to make one HTTP request itself (since v0.3.0), filling the {{bridge.NAME}}
+	// placeholders in its header values with the credentials it holds: after Opened, the stream carries one HTTPCall
+	// line and its body (BodyLength bytes), then the relay's one HTTPAnswer line and its body.
+	KindHTTP = "http"
 )
+
+// PlaceholderPattern is how a header value names a credential the relay holds: {{bridge.NAME}}, NAME of A-Z, a-z, 0-9, _.
+const PlaceholderPattern = `\{\{\s*bridge\.([A-Za-z0-9_]+)\s*\}\}`
+
+// MaxHTTPBody is the most an HTTP call's body may be; MaxHTTPAnswerBody the most its answer's.
+const (
+	MaxHTTPBody       = 32 << 20
+	MaxHTTPAnswerBody = 64 << 20
+)
+
+// HTTPCall is what an http stream asks of the relay. Its body follows the line: exactly BodyLength bytes.
+type HTTPCall struct {
+	Method string `json:"method"`
+	// URL is http:// or https://; placeholders are never filled in it.
+	URL string `json:"url"`
+	// Headers in the order sent; only their values may hold {{bridge.NAME}}.
+	Headers    [][2]string `json:"headers,omitempty"`
+	BodyLength int64       `json:"body_length"`
+	// CA is the authority (PEM) the server's certificate chains to ("": the system's).
+	CA        string `json:"ca,omitempty"`
+	TimeoutMs int    `json:"timeout_ms"`
+}
+
+// HTTPAnswer is the relay's answer, its body following the line (BodyLength bytes). Refused: the relay's own check
+// turned the call away (Code: not_allowed, unknown_secret, secret_host, secret_path, rate_limited, model_not_allowed,
+// token_cap; Error says why in plain words) and no request was sent. Code unreachable / timeout / too_large: the
+// request failed on the way. Every credential value the answer carried is replaced by [bridge.NAME].
+type HTTPAnswer struct {
+	Status     int         `json:"status,omitempty"`
+	Headers    [][2]string `json:"headers,omitempty"`
+	BodyLength int64       `json:"body_length"`
+	Refused    bool        `json:"refused,omitempty"`
+	Code       string      `json:"code,omitempty"`
+	Error      string      `json:"error,omitempty"`
+	// Secrets names the credentials filled in, for both sides' records.
+	Secrets []string `json:"secrets,omitempty"`
+	// Model and tokens, when an LLM-aware credential was used and the answer said them.
+	Model            string `json:"model,omitempty"`
+	PromptTokens     int64  `json:"prompt_tokens,omitempty"`
+	CompletionTokens int64  `json:"completion_tokens,omitempty"`
+}
 
 // KafkaCall is what a kafka stream asks of the relay: messages sent to a topic, or a topic read.
 type KafkaCall struct {
