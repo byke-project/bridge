@@ -72,6 +72,7 @@ sends the answer back.
 docker run -d --name byke-bridge --restart unless-stopped \
   -v byke-bridge:/var/lib/byke-bridge \
   -v /etc/byke-bridge/llm-key:/run/secrets/llm-key:ro \
+  -v /etc/byke-bridge/erp-ca.pem:/run/secrets/erp-ca.pem:ro \
   -e BYKE_BRIDGE_SECRETS=LLM_KEY,ERP_TOKEN \
   -e BYKE_BRIDGE_SECRET_LLM_KEY_FILE=/run/secrets/llm-key \
   -e BYKE_BRIDGE_SECRET_LLM_KEY_HOSTS=api.openai.com:443 \
@@ -79,42 +80,59 @@ docker run -d --name byke-bridge --restart unless-stopped \
   -e BYKE_BRIDGE_SECRET_LLM_KEY_MODELS=gpt-5-mini,gpt-5 \
   -e BYKE_BRIDGE_SECRET_LLM_KEY_TOKENS_PER_DAY=5000000 \
   -e BYKE_BRIDGE_SECRET_ERP_TOKEN="Bearer …" \
-  -e BYKE_BRIDGE_SECRET_ERP_TOKEN_HOSTS=erp.internal:443 \
+  -e BYKE_BRIDGE_SECRET_ERP_TOKEN_HOSTS=erp.internal:443,http://erp-legacy.internal:8080 \
+  -e BYKE_BRIDGE_SECRET_ERP_TOKEN_CA_FILE=/run/secrets/erp-ca.pem \
   -e BYKE_BRIDGE_SECRET_ERP_TOKEN_RPM=60 \
   ghcr.io/byke-project/bridge:latest
 ```
 
 Here byke's requests would say `Authorization: Bearer {{bridge.LLM_KEY}}` and `Authorization: {{bridge.ERP_TOKEN}}`.
 Names are letters, digits and `_`. Prefer `_FILE` (a Docker or Kubernetes secret) to putting a value on the command
-line; one trailing newline in the file is ignored. At start, the relay prints each credential's name, hosts and limits,
-never its value. It also tells byke the names and hosts, so they show on the Bridges page.
+line; one trailing newline in the file is ignored. At start, the relay prints each credential's name, hosts, headers
+and limits, never its value. It also tells byke the names, hosts and headers, so they show on the Bridges page.
 
 **Where a credential may go.** The relay refuses a request, and sends nothing, when:
 
-- the request's host and port aren't among the credential's `_HOSTS` (required). Those hosts need no
+- the request's host and port aren't among the credential's `_HOSTS` (required), or its scheme isn't the one they
+  name. A bare `host:port` means https only; write `http://host:port` to allow plain http. Those hosts need no
   `BYKE_BRIDGE_ALLOW` line for requests that carry the credential;
+- the credential is in a header that `_HEADERS` doesn't name (case-insensitive; when not set: `Authorization`,
+  `X-API-Key`, `api-key`). It is never filled into the URL, and one written in the body is sent as written, not
+  filled in;
 - `_PATHS` is set and the request's method and path aren't listed (`METHOD /path`; a path ending in `*` matches every
-  path that starts with it). A path with `.` or `..` segments or an escaped slash is refused too;
-- the credential is in the URL. Credentials are filled in header values only. One written in the body is sent as
-  written, not filled in;
+  path that starts with it). A path with `.` or `..` segments, an escaped slash or a `;` is refused too;
 - the URL isn't for the target byke sent the request to (the one registered on the Bridges page).
 
-**Limits**, each per credential:
+A request carrying a credential trusts only the credential's own certificate authority (`_CA_FILE`) or, without
+one, the system's. It never trusts one byke sends. To a credential's host, with or without the credential, the relay
+drops `Range`, `If-Range`, `X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`, `X-Original-URL` and
+`X-Rewrite-URL`, so a request can't ask for part of an answer, or for another method or path than the one checked.
+byke's plain tunnels can't reach a credential's host at all, by its name or by its address. Only the requests the
+relay makes itself can.
+
+**Limits**, each per credential. They are per relay: two relays for the same bridge allow twice as much, so give each
+relay its share.
 
 - `_RPM`: requests a minute, 120 when not set. A minute's worth may go at once, then they refill at that rate.
-- `_MODELS`: when set, a JSON body's `model` must be one of these.
-- `_TOKENS_PER_DAY`: when set, the relay adds up the token usage the answers report (`prompt_tokens` and
-  `completion_tokens`, or `input_tokens` and `output_tokens`, streamed answers included) for each UTC day. It keeps the
-  count in its state volume, so a restart doesn't reset it. Once the cap is reached, it refuses the credential until
-  midnight UTC. An answer that reports no usage isn't counted.
+- `_MODELS`: when set, a request's body must be strict JSON (no byte order mark, `NaN` or `Infinity`) that names one
+  `model` from the list. A body without a model, or with the key twice in any mix of cases, is refused.
+- `_TOKENS_PER_DAY`: when set, the relay counts tokens for each UTC day and keeps the count in its state volume, so a
+  restart doesn't reset it. Before sending, it sets aside the most the request may use: the `max_tokens`,
+  `max_completion_tokens` or `max_output_tokens` it declares (8192 when it declares none), plus a quarter of its body's
+  bytes. It refuses the request if the day's tokens, the requests still on their way and this one would go over the
+  cap. When the answer comes, the relay charges the usage it reports (`prompt_tokens` and `completion_tokens`, or
+  `input_tokens` and `output_tokens`, streamed answers included). A request that fails after it was sent (a timeout,
+  an answer it couldn't read) is charged what was set aside. A streamed request (`"stream": true`) must ask for its
+  usage with `stream_options.include_usage`.
 
 A refusal says why in plain words, for example `ERP_TOKEN is sent only to erp.internal:443`.
 
-**The answer.** The relay never follows a redirect: the redirect itself is the answer. Before the answer goes back,
-every copy of the credential in its headers and body is replaced with `[bridge.NAME]`: the value, the token after its
-scheme (`Bearer …`), and their JSON- and URL-escaped forms. This way an endpoint that echoes its request can't hand the
-credential back. To see the answer as written, the relay asks for gzip itself and decodes it. An answer in an encoding
-it can't read isn't passed on. Request bodies may be up to 32 MiB, answers up to 64 MiB, and the timeout up to
+**The answer.** The relay never follows a redirect: the redirect itself is the answer. Before any answer goes back,
+every copy of every credential the relay holds is replaced with `[bridge.NAME]` in its headers and body: the value,
+the token after its scheme (`Bearer …`), and their JSON- and URL-escaped forms. This way an endpoint that echoes its
+request, or returns what an earlier request stored, can't hand a credential back. To read the answer as written, the
+relay asks a credential's host for gzip itself and decodes it. An answer from such a host in an encoding the relay
+can't read isn't passed on. Request bodies may be up to 32 MiB, answers up to 64 MiB, and the timeout up to
 5 minutes.
 
 **Its log** has one JSON line per request: the call's id, the method, host and path (without the query), the
@@ -139,7 +157,9 @@ credentials' names, the status, the bytes, the duration and whether it was refus
 | `BYKE_BRIDGE_LOG_FILE` | `--log-file` | none |
 | `BYKE_BRIDGE_SECRETS` | | the credentials it holds, comma separated: none |
 | `BYKE_BRIDGE_SECRET_<NAME>` or `BYKE_BRIDGE_SECRET_<NAME>_FILE` | | a credential's value, or a file holding it |
-| `BYKE_BRIDGE_SECRET_<NAME>_HOSTS` | | required: the only `host:port` it is sent to, comma separated |
+| `BYKE_BRIDGE_SECRET_<NAME>_HOSTS` | | required: the only places it is sent to, comma separated: `host:port` (https only) or `http://host:port` |
+| `BYKE_BRIDGE_SECRET_<NAME>_HEADERS` | | `Authorization,X-API-Key,api-key`: the only headers it is filled into |
+| `BYKE_BRIDGE_SECRET_<NAME>_CA_FILE` | | the system's authorities: the authority (PEM) its hosts' certificates chain to |
 | `BYKE_BRIDGE_SECRET_<NAME>_PATHS` | | any path: `METHOD /path`, comma separated |
 | `BYKE_BRIDGE_SECRET_<NAME>_RPM` | | 120 requests a minute |
 | `BYKE_BRIDGE_SECRET_<NAME>_MODELS` | | any model |

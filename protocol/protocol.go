@@ -68,8 +68,12 @@ type Relay struct {
 type SecretInfo struct {
 	// Name is what a call names it by: {{bridge.NAME}}.
 	Name string `json:"name"`
-	// Hosts are the only host:port it is ever sent to.
+	// Hosts are the only places it is ever sent to, as written: host:port (https only) or http://host:port.
 	Hosts []string `json:"hosts"`
+	// Headers are the only header names it is filled into (case-insensitive).
+	Headers []string `json:"headers,omitempty"`
+	// CA says whether it trusts its own authority (else the system's); a call carrying it ignores the call's CA.
+	CA bool `json:"ca,omitempty"`
 	// Paths, when set, narrow it to these methods and paths ("POST /v1/chat/completions").
 	Paths []string `json:"paths,omitempty"`
 	// RPM is its requests per minute.
@@ -216,11 +220,11 @@ type HTTPCall struct {
 }
 
 // HTTPAnswer is the relay's answer, its body following the line (BodyLength bytes). Refused: the relay's own check
-// turned the call away (Code: not_allowed, unknown_secret, secret_host, secret_path, rate_limited, model_not_allowed,
-// token_cap; invalid_request for a call that can't be made, too_large for a body over MaxHTTPBody; Error says why in
-// plain words) and no request was sent. Code unreachable / timeout / too_large: the request failed on the way;
-// encoded_answer: a call carrying a credential was answered in an encoding the relay can't read to scrub, so not
-// passed on. Every credential value the answer carried is replaced by [bridge.NAME].
+// turned the call away (Code: not_allowed, unknown_secret, secret_host, secret_header, secret_path, rate_limited,
+// model_not_allowed, token_cap; invalid_request for a call that can't be made, too_large for a body over MaxHTTPBody;
+// Error says why in plain words) and no request was sent. Code unreachable / timeout / too_large: the request failed
+// on the way; encoded_answer: an answer from a credential's host came in an encoding the relay can't read to scrub,
+// so it was not passed on. Every credential value the relay holds is replaced by [bridge.NAME] in every answer.
 type HTTPAnswer struct {
 	Status     int         `json:"status,omitempty"`
 	Headers    [][2]string `json:"headers,omitempty"`

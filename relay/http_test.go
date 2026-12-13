@@ -130,7 +130,7 @@ func TestAnHTTPCallFillsHeadersOnly_andScrubsTheAnswer(t *testing.T) {
 	}))
 	defer srv.Close()
 	_, port, o := serverAt(t, srv)
-	r, logs := httpRelay(t, "", nil, Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{"127.0.0.1:" + itoa(port)}})
+	r, logs := httpRelay(t, "", nil, Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{"http://127.0.0.1:" + itoa(port)}})
 
 	_, a, body := do(t, r, o, protocol.HTTPCall{Method: "post", URL: srv.URL + "/echo?page=2", TimeoutMs: 5000,
 		Headers: [][2]string{{"Authorization", "{{ bridge.ERP_TOKEN }}"}, {"Content-Type", "application/json"}}},
@@ -185,8 +185,9 @@ func TestRefusalsComeBeforeAnyRequest(t *testing.T) {
 	host, port, o := serverAt(t, srv)
 	here := "127.0.0.1:" + itoa(port)
 	r, _ := httpRelay(t, "", []string{here},
-		Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{here}, Paths: []string{"GET /api/*", "POST /api/orders"}},
-		Secret{Name: "ELSEWHERE", Value: "fake-elsewhere-0123", Hosts: []string{"erp.internal:443"}})
+		Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{"http://" + here}, Paths: []string{"GET /api/*", "POST /api/orders"}},
+		Secret{Name: "ELSEWHERE", Value: "fake-elsewhere-0123", Hosts: []string{"erp.internal:443"}},
+		Secret{Name: "HTTPS_ONLY", Value: "fake-https-only-0123", Hosts: []string{here}})
 	auth := [][2]string{{"Authorization", "{{bridge.ERP_TOKEN}}"}}
 	for _, tc := range []struct {
 		name    string
@@ -216,6 +217,15 @@ func TestRefusalsComeBeforeAnyRequest(t *testing.T) {
 			"secret_path", ".. segment"},
 		{"an escaped slash", o, protocol.HTTPCall{Method: "GET", URL: srv.URL + "/api/..%2Fadmin", Headers: auth},
 			"secret_path", "escaped slash"},
+		{"a ; in a segment", o, protocol.HTTPCall{Method: "GET", URL: srv.URL + "/api;x=1/items", Headers: auth},
+			"secret_path", "a ;"},
+		{"an escaped ;", o, protocol.HTTPCall{Method: "GET", URL: srv.URL + "/api/items%3B/x", Headers: auth},
+			"secret_path", "a ;"},
+		{"a header it isn't filled into", o, protocol.HTTPCall{Method: "GET", URL: srv.URL + "/api/x",
+			Headers: [][2]string{{"X-Debug", "{{bridge.ERP_TOKEN}}"}}}, "secret_header",
+			"ERP_TOKEN is filled in only in Authorization, X-API-Key, api-key"},
+		{"http to an https binding", o, protocol.HTTPCall{Method: "GET", URL: srv.URL + "/api/x",
+			Headers: [][2]string{{"Authorization", "{{bridge.HTTPS_ONLY}}"}}}, "secret_host", "over https only"},
 		{"a credential in a header's name", o, protocol.HTTPCall{Method: "GET", URL: srv.URL + "/api/x",
 			Headers: [][2]string{{"{{bridge.ERP_TOKEN}}", "x"}}}, "not_allowed", "value only"},
 	} {
@@ -238,7 +248,7 @@ func TestRefusalsComeBeforeAnyRequest(t *testing.T) {
 		t.Fatalf("an unnamed target: %+v", opened)
 	}
 	// A credential's host is reachable only with that credential: without it, the allow list decides.
-	r2, _ := httpRelay(t, "", nil, Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{here}})
+	r2, _ := httpRelay(t, "", nil, Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{"http://" + here}})
 	if _, a, _ := do(t, r2, o, protocol.HTTPCall{Method: "GET", URL: srv.URL + "/x"}, ""); !a.Refused || a.Code != "not_allowed" {
 		t.Fatalf("no credential, not in the allow list: %+v", a)
 	}
@@ -251,7 +261,7 @@ func TestThePerMinuteLimit(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {}))
 	defer srv.Close()
 	_, port, o := serverAt(t, srv)
-	r, _ := httpRelay(t, "", nil, Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{"127.0.0.1:" + itoa(port)}, RPM: 2})
+	r, _ := httpRelay(t, "", nil, Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{"http://127.0.0.1:" + itoa(port)}, RPM: 2})
 	clock := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
 	r.now = func() time.Time { return clock }
 	call := protocol.HTTPCall{Method: "GET", URL: srv.URL, Headers: [][2]string{{"Authorization", "{{bridge.ERP_TOKEN}}"}}}
@@ -277,7 +287,7 @@ func TestTheModelsList(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { hits.Add(1) }))
 	defer srv.Close()
 	_, port, o := serverAt(t, srv)
-	r, _ := httpRelay(t, "", nil, Secret{Name: "LLM", Value: fakeLLM, Hosts: []string{"127.0.0.1:" + itoa(port)}, Models: []string{"small", "large"}})
+	r, _ := httpRelay(t, "", nil, Secret{Name: "LLM", Value: fakeLLM, Hosts: []string{"http://127.0.0.1:" + itoa(port)}, Models: []string{"small", "large"}})
 	key := [][2]string{{"Authorization", "Bearer {{bridge.LLM}}"}}
 	try := func(body string, headers ...[2]string) protocol.HTTPAnswer {
 		_, a, _ := do(t, r, o, protocol.HTTPCall{Method: "POST", URL: srv.URL + "/v1/chat/completions", Headers: append(headers, key...)}, body)
@@ -288,8 +298,16 @@ func TestTheModelsList(t *testing.T) {
 			t.Fatalf("%s: %+v", body, a)
 		}
 	}
-	if a := try(`{"model": "huge",}`, [2]string{"Content-Type", "application/json"}); a.Code != "model_not_allowed" {
-		t.Fatalf("a body that says it is JSON but doesn't parse: %+v", a)
+	for _, body := range []string{`{"model": "small",}`, "\xef\xbb\xbf{\"model\":\"small\"}", `{"model":"small","top_p":NaN}`,
+		`{"model":"small","t":Infinity}`, `model=small`} {
+		if a := try(body, [2]string{"Content-Type", "text/plain"}); a.Code != "model_not_allowed" || !strings.Contains(a.Error, "strict JSON") {
+			t.Fatalf("%q, whatever its Content-Type: %+v", body, a)
+		}
+	}
+	for _, body := range []string{`{"model":"small","MODEL":"huge"}`, `{"Model":"small"}`} {
+		if a := try(body); a.Code != "model_not_allowed" || !strings.Contains(a.Error, "no single model") {
+			t.Fatalf("%s: %+v", body, a)
+		}
 	}
 	if hits.Load() != 0 {
 		t.Fatal("a refused model reached the server")
@@ -310,23 +328,27 @@ func TestTheDailyTokenCapIsKeptAcrossARestart(t *testing.T) {
 	defer srv.Close()
 	_, port, o := serverAt(t, srv)
 	dir := t.TempDir()
-	llm := Secret{Name: "LLM", Value: fakeLLM, Hosts: []string{"127.0.0.1:" + itoa(port)}, TokensPerDay: 100}
+	llm := Secret{Name: "LLM", Value: fakeLLM, Hosts: []string{"http://127.0.0.1:" + itoa(port)}, TokensPerDay: 190}
 	clock := time.Date(2026, 12, 13, 23, 0, 0, 0, time.UTC)
 	r, logs := httpRelay(t, dir, nil, llm)
 	r.now = func() time.Time { return clock }
 	call := protocol.HTTPCall{Method: "POST", URL: srv.URL + "/v1/chat/completions", Headers: [][2]string{{"Authorization", "Bearer {{bridge.LLM}}"}}}
-	_, a, _ := do(t, r, o, call, `{"model":"small"}`)
+	ask := `{"model":"small","max_tokens":10}` // reserves 10 + 33/4 = 18
+	_, a, _ := do(t, r, o, call, ask)
 	if a.Code != "" || a.Model != "small-2026-12" || a.PromptTokens != 60 || a.CompletionTokens != 30 {
 		t.Fatalf("the first call: %+v", a)
 	}
 	if !strings.Contains(logs.String(), `"model":"small-2026-12","prompt_tokens":60,"completion_tokens":30`) {
 		t.Fatalf("the log line's model and tokens: %s", logs.String())
 	}
-	if _, a, _ = do(t, r, o, call, `{"model":"small"}`); a.Code != "" {
-		t.Fatalf("90 of 100 used: %+v", a)
+	if _, a, _ = do(t, r, o, call, ask); a.Code != "" {
+		t.Fatalf("90 used, 18 reserved, of 190: %+v", a)
 	}
-	if _, a, _ = do(t, r, o, call, `{"model":"small"}`); a.Code != "token_cap" || !a.Refused {
-		t.Fatalf("180 of 100 used: %+v", a)
+	if _, a, _ = do(t, r, o, call, ask); a.Code != "token_cap" || !a.Refused || !strings.Contains(a.Error, "would go over") {
+		t.Fatalf("180 used, 18 more would go over 190: %+v", a)
+	}
+	if _, a, _ = do(t, r, o, call, `{"model":"small"}`); a.Code != "token_cap" {
+		t.Fatalf("no maximum declared reserves 8192: %+v", a)
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, "token-usage.json"))
 	if string(b) != `{"day":"2026-12-13","tokens":{"LLM":180}}` {
@@ -336,17 +358,93 @@ func TestTheDailyTokenCapIsKeptAcrossARestart(t *testing.T) {
 	// Restarted on the same state: still capped today; tomorrow (UTC) it may be used again.
 	r2, _ := httpRelay(t, dir, nil, llm)
 	r2.now = func() time.Time { return clock }
-	if _, a, _ = do(t, r2, o, call, `{}`); a.Code != "token_cap" {
+	if _, a, _ = do(t, r2, o, call, ask); a.Code != "token_cap" {
 		t.Fatalf("after a restart: %+v", a)
 	}
 	clock = clock.Add(90 * time.Minute)
-	if _, a, _ = do(t, r2, o, call, `{}`); a.Code != "" {
+	if _, a, _ = do(t, r2, o, call, ask); a.Code != "" {
 		t.Fatalf("the next UTC day: %+v", a)
 	}
 	// A book that can't be read stops the relay rather than counting from zero.
 	_ = os.WriteFile(filepath.Join(dir, "token-usage.json"), []byte("{"), 0o600)
 	if _, err := New(Config{StateDir: dir, Token: "t", Secrets: []Secret{llm}}); err == nil || !strings.Contains(err.Error(), "token-usage.json") {
 		t.Fatalf("a broken book: %v", err)
+	}
+}
+
+// A capped call reserves its declared maximum before it is sent; calls on their way count against the cap; one that
+// fails on the way is charged its reservation; a stream must ask for its usage.
+func TestTokenReservations(t *testing.T) {
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/hold", func(w http.ResponseWriter, req *http.Request) {
+		<-release
+		_, _ = io.WriteString(w, `{"usage":{"input_tokens":100,"output_tokens":50}}`)
+	})
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, req *http.Request) {
+		select {
+		case <-req.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	})
+	mux.HandleFunc("/nousage", func(w http.ResponseWriter, req *http.Request) { _, _ = io.WriteString(w, `{"ok":true}`) })
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	_, port, o := serverAt(t, srv)
+	dir := t.TempDir()
+	r, _ := httpRelay(t, dir, nil, Secret{Name: "LLM", Value: fakeLLM, Hosts: []string{"http://127.0.0.1:" + itoa(port)}, TokensPerDay: 10000})
+	key := [][2]string{{"x-api-key", "{{bridge.LLM}}"}}
+	at := func(path string) protocol.HTTPCall {
+		return protocol.HTTPCall{Method: "POST", URL: srv.URL + path, Headers: key, TimeoutMs: 5000}
+	}
+	spent := func() int64 { return r.usage.spent("LLM", r.now()) }
+
+	if _, a, _ := do(t, r, o, at("/nousage"), `{"stream":true,"max_tokens":5}`); a.Code != "token_cap" ||
+		a.Error != "LLM has a daily token cap: a streamed call must ask for its usage (stream_options.include_usage)" {
+		t.Fatalf("a stream without its usage: %+v", a)
+	}
+	if _, a, _ := do(t, r, o, at("/nousage"), `{"stream":true,"stream_options":{"include_usage":true},"max_tokens":5}`); a.Code != "" || spent() != 0 {
+		t.Fatalf("a stream asking for its usage, none reported, strict JSON: charged nothing: %+v %d", a, spent())
+	}
+
+	first := make(chan protocol.HTTPAnswer)
+	go func() { _, a, _ := do(t, r, o, at("/hold"), `{"max_output_tokens":9000}`); first <- a }()
+	deadline := time.Now().Add(5 * time.Second)
+	for r.usage.reservedFor("LLM") == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, a, _ := do(t, r, o, at("/nousage"), `{"max_completion_tokens":2000}`); a.Code != "token_cap" {
+		t.Fatalf("9000 reserved on its way, 2000 more would go over 10000: %+v", a)
+	}
+	close(release)
+	if a := <-first; a.Code != "" || spent() != 150 {
+		t.Fatalf("settled to the usage it reported: %+v, spent %d", a, spent())
+	}
+	if _, a, _ := do(t, r, o, protocol.HTTPCall{Method: "POST", URL: srv.URL + "/slow", Headers: key, TimeoutMs: 100}, `{"max_tokens":40}`); a.Code != "timeout" ||
+		spent() != 150+40+4 {
+		t.Fatalf("a timeout is charged its reservation: %+v, spent %d", a, spent())
+	}
+	if r.usage.reservedFor("LLM") != 0 {
+		t.Fatalf("reservations left: %d", r.usage.reservedFor("LLM"))
+	}
+}
+
+func TestReadingABody(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want bodyFacts
+	}{
+		{`{"model":"m","stream":false,"max_tokens":"300"}`, bodyFacts{strict: true, object: true, models: []string{"m"}, modelExact: true, maxTokens: 300}},
+		{`{"Model":"m","model":"n"}`, bodyFacts{strict: true, object: true, models: []string{"m", "n"}}},
+		{`{"stream":1,"stream_options":{"include_usage":true,"INCLUDE_USAGE":false}}`, bodyFacts{strict: true, object: true, modelExact: true, stream: true}},
+		{"\xef\xbb\xbf{\"model\":\"m\"}", bodyFacts{modelExact: true}},
+		{`{"model":"m","temperature":NaN}`, bodyFacts{modelExact: true}},
+		{`[1]`, bodyFacts{strict: true, modelExact: true}},
+	} {
+		got := readBody([]byte(tc.body))
+		if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Errorf("%s: %+v", tc.body, got)
+		}
 	}
 }
 
@@ -377,7 +475,7 @@ func TestARedirectIsAnsweredNotFollowed(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	_, port, o := serverAt(t, srv)
-	r, _ := httpRelay(t, "", nil, Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{"127.0.0.1:" + itoa(port)}})
+	r, _ := httpRelay(t, "", nil, Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{"http://127.0.0.1:" + itoa(port)}})
 	_, a, _ := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL + "/go", Headers: [][2]string{{"Authorization", "{{bridge.ERP_TOKEN}}"}}}, "")
 	if a.Code != "" || a.Status != http.StatusFound || header(a, "Location") != "/landing" || landed.Load() != 0 {
 		t.Fatalf("the redirect: %+v (landed %d)", a, landed.Load())
@@ -401,7 +499,7 @@ func TestFailuresOnTheWay(t *testing.T) {
 	defer srv.Close()
 	_, port, o := serverAt(t, srv)
 	here := "127.0.0.1:" + itoa(port)
-	r, _ := httpRelay(t, "", []string{"127.0.0.1:*"}, Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{here}})
+	r, _ := httpRelay(t, "", []string{"127.0.0.1:*"}, Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{"http://" + here}})
 	r.maxAnswer = 1024
 	auth := [][2]string{{"Authorization", "{{bridge.ERP_TOKEN}}"}}
 
@@ -414,8 +512,12 @@ func TestFailuresOnTheWay(t *testing.T) {
 	if _, a, _ := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL + "/br", Headers: auth}, ""); a.Code != "encoded_answer" {
 		t.Fatalf("an encoding it can't read, with a credential: %+v", a)
 	}
-	if _, a, body := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL + "/br"}, ""); a.Code != "" || len(body) != 3 {
-		t.Fatalf("the same without a credential is passed on: %+v", a)
+	if _, a, _ := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL + "/br"}, ""); a.Code != "encoded_answer" {
+		t.Fatalf("the same from a credential's host, without the credential: %+v", a)
+	}
+	plain, _ := httpRelay(t, "", []string{here})
+	if _, a, body := do(t, plain, o, protocol.HTTPCall{Method: "GET", URL: srv.URL + "/br"}, ""); a.Code != "" || len(body) != 3 {
+		t.Fatalf("from a host no credential is bound to, it is passed on: %+v", a)
 	}
 	l, _ := net.Listen("tcp", "127.0.0.1:0")
 	closed := l.Addr().(*net.TCPAddr).Port
@@ -427,18 +529,36 @@ func TestFailuresOnTheWay(t *testing.T) {
 	}
 }
 
-func TestHTTPSWithTheCallsAuthority(t *testing.T) {
+// A call carrying a credential trusts the credential's own authority (or the system's), never the one byke sends; a
+// call without one trusts byke's.
+func TestHTTPSTrustsTheCredentialsAuthority(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { _, _ = io.WriteString(w, "ok") }))
 	defer srv.Close()
 	_, port, o := serverAt(t, srv)
-	r, _ := httpRelay(t, "", nil, Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{"127.0.0.1:" + itoa(port)}})
+	here := "127.0.0.1:" + itoa(port)
 	ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}))
-	auth := [][2]string{{"Authorization", "{{bridge.ERP_TOKEN}}"}}
-	if _, a, body := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL, CA: ca, Headers: auth}, ""); a.Code != "" || body != "ok" {
-		t.Fatalf("with the authority: %+v", a)
+	r, _ := httpRelay(t, "", []string{here},
+		Secret{Name: "OWN_CA", Value: fakeERP, Hosts: []string{here}, CA: ca},
+		Secret{Name: "SYSTEM", Value: "fake-system-0123456", Hosts: []string{"https://" + here}})
+	with := func(name string) [][2]string { return [][2]string{{"Authorization", "{{bridge." + name + "}}"}} }
+	if _, a, body := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL, Headers: with("OWN_CA")}, ""); a.Code != "" || body != "ok" {
+		t.Fatalf("its own authority: %+v", a)
 	}
-	if _, a, _ := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL, Headers: auth}, ""); a.Code != "unreachable" {
-		t.Fatalf("without it: %+v", a)
+	if _, a, _ := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL, CA: ca, Headers: with("SYSTEM")}, ""); a.Code != "unreachable" ||
+		!strings.Contains(a.Error, "unknown authority") {
+		t.Fatalf("byke's authority is ignored for a credential: %+v", a)
+	}
+	if _, a, _ := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL, Headers: [][2]string{{"Authorization", "{{bridge.OWN_CA}}"},
+		{"X-API-Key", "{{bridge.SYSTEM}}"}}}, ""); a.Code != "invalid_request" {
+		t.Fatalf("credentials that trust different authorities: %+v", a)
+	}
+	if _, a, body := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL, CA: ca}, ""); a.Code != "" || body != "ok" {
+		t.Fatalf("no credential: byke's authority: %+v", a)
+	}
+	// A bare host:port is https only.
+	if _, a, _ := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: "http://" + here, Headers: with("OWN_CA")}, ""); a.Code != "secret_host" ||
+		a.Error != "OWN_CA is sent to "+here+" over https only" {
+		t.Fatalf("plain http with an https binding: %+v", a)
 	}
 }
 
@@ -460,8 +580,111 @@ func TestTheRelayTellsBykeItsCredentialsNotTheirValues(t *testing.T) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	raw := string(g.raws[0])
-	if !strings.Contains(raw, `"secrets":[{"name":"LLM","hosts":["api.llm.example:443"],"rpm":120,"models":["small"],"tokens_per_day":1000}]`) ||
+	if !strings.Contains(raw, `"secrets":[{"name":"LLM","hosts":["api.llm.example:443"],"headers":["Authorization","X-API-Key","api-key"],"rpm":120,`+
+		`"models":["small"],"tokens_per_day":1000}]`) ||
 		strings.Contains(raw, "fake-llm") {
 		t.Fatalf("the enrollment said: %s", raw)
+	}
+}
+
+func (u *usageBook) reservedFor(name string) int64 {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.inFlight[name]
+}
+
+// A credential goes only into the headers it names (case-insensitive), the defaults when it names none.
+func TestOnlyItsHeadersCarryACredential(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { got = req.Header.Get("X-Custom") }))
+	defer srv.Close()
+	_, port, o := serverAt(t, srv)
+	r, _ := httpRelay(t, "", nil, Secret{Name: "CUSTOM", Value: fakeERP, Hosts: []string{"http://127.0.0.1:" + itoa(port)}, Headers: []string{"X-Custom"}})
+	if _, a, _ := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL, Headers: [][2]string{{"x-custom", "{{bridge.CUSTOM}}"}}}, ""); a.Code != "" ||
+		got != fakeERP {
+		t.Fatalf("its own header: %+v", a)
+	}
+	if _, a, _ := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL, Headers: [][2]string{{"Authorization", "{{bridge.CUSTOM}}"}}}, ""); a.Code != "secret_header" ||
+		a.Error != "CUSTOM is filled in only in X-Custom" {
+		t.Fatalf("another header: %+v", a)
+	}
+	if r.Secrets()[0].Headers[0] != "X-Custom" {
+		t.Fatalf("reported: %+v", r.Secrets())
+	}
+}
+
+// Every credential the relay holds is scrubbed from every answer: one the call didn't carry, and a call carrying none.
+func TestEveryHeldCredentialIsScrubbedFromEveryAnswer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("X-Stored", fakeLLM)
+		_, _ = io.WriteString(w, "stored earlier: "+fakeERP+" and "+fakeLLM)
+	}))
+	defer srv.Close()
+	_, port, o := serverAt(t, srv)
+	here := "127.0.0.1:" + itoa(port)
+	r, _ := httpRelay(t, "", []string{here}, Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{"erp.internal:443"}},
+		Secret{Name: "LLM", Value: fakeLLM, Hosts: []string{"http://" + here}})
+	want := "stored earlier: [bridge.ERP_TOKEN] and [bridge.LLM]"
+	for _, headers := range [][][2]string{nil, {{"Authorization", "{{bridge.LLM}}"}}} {
+		_, a, body := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL, Headers: headers}, "")
+		if a.Code != "" || body != want || header(a, "X-Stored") != "[bridge.LLM]" {
+			t.Fatalf("%v: %q %+v", headers, body, a)
+		}
+	}
+}
+
+// To a credential's host, nothing asks for part of an answer, or for another method or path than the one checked;
+// the relay asks for gzip itself.
+func TestACredentialsHostGetsNoPartsAndNoOverrides(t *testing.T) {
+	var seen http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { seen = req.Header.Clone() }))
+	defer srv.Close()
+	_, port, o := serverAt(t, srv)
+	here := "127.0.0.1:" + itoa(port)
+	r, _ := httpRelay(t, "", []string{here}, Secret{Name: "ERP_TOKEN", Value: fakeERP, Hosts: []string{"http://" + here}})
+	headers := [][2]string{{"Range", "bytes=0-3"}, {"If-Range", "x"}, {"X-HTTP-Method-Override", "DELETE"}, {"X-HTTP-Method", "DELETE"},
+		{"X-Method-Override", "DELETE"}, {"X-Original-URL", "/admin"}, {"X-Rewrite-URL", "/admin"}, {"Accept-Encoding", "br"}, {"X-Kept", "1"}}
+	for _, with := range [][][2]string{{{"Authorization", "{{bridge.ERP_TOKEN}}"}}, nil} {
+		if _, a, _ := do(t, r, o, protocol.HTTPCall{Method: "GET", URL: srv.URL, Headers: append(with, headers...)}, ""); a.Code != "" {
+			t.Fatalf("%+v", a)
+		}
+		for _, h := range guardedHeaders[1:] {
+			if seen.Get(h) != "" {
+				t.Fatalf("%s reached a credential's host (carrying it: %v)", h, with != nil)
+			}
+		}
+		if seen.Get("Accept-Encoding") != "gzip" || seen.Get("X-Kept") != "1" {
+			t.Fatalf("headers seen: %v", seen)
+		}
+	}
+}
+
+// No tunnel reaches a credential's host, by its name or by an address it resolves to.
+func TestNoTunnelToACredentialsHost(t *testing.T) {
+	host, port := echoServer(t)
+	r, _ := httpRelay(t, "", []string{"127.0.0.0/8:*", "localhost:*"}, Secret{Name: "ERP_TOKEN", Value: fakeERP,
+		Hosts: []string{"http://localhost:" + itoa(port)}})
+	for _, h := range []string{"localhost", host} {
+		gw, relaySide := net.Pipe()
+		done := make(chan struct{})
+		go func() { r.serve(relaySide); close(done) }()
+		_ = protocol.WriteLine(gw, protocol.Open{Kind: protocol.KindConnect, Host: h, Port: port})
+		var opened protocol.Opened
+		if err := protocol.ReadLine(gw, &opened); err != nil || opened.OK || opened.Code != "not_allowed" ||
+			!strings.Contains(opened.Error, "reached only through calls the relay makes itself (it is bound to a credential)") {
+			t.Fatalf("a tunnel to %s: %+v %v", h, opened, err)
+		}
+		gw.Close()
+		<-done
+	}
+	// Another port on the same host: a tunnel as before.
+	otherHost, otherPort := echoServer(t)
+	gw, relaySide := net.Pipe()
+	go r.serve(relaySide)
+	defer gw.Close()
+	_ = protocol.WriteLine(gw, protocol.Open{Kind: protocol.KindConnect, Host: otherHost, Port: otherPort})
+	var opened protocol.Opened
+	if err := protocol.ReadLine(gw, &opened); err != nil || !opened.OK {
+		t.Fatalf("another port: %+v %v", opened, err)
 	}
 }

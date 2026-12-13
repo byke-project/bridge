@@ -61,8 +61,8 @@ func main() {
 	}
 	for _, s := range r.Secrets() {
 		// Names, hosts and limits; never a value.
-		log.Info("credential held", "name", s.Name, "hosts", s.Hosts, "paths", s.Paths, "rpm", s.RPM, "models", s.Models,
-			"tokens_per_day", s.TokensPerDay)
+		log.Info("credential held", "name", s.Name, "hosts", s.Hosts, "headers", s.Headers, "own_ca", s.CA, "paths", s.Paths,
+			"rpm", s.RPM, "models", s.Models, "tokens_per_day", s.TokensPerDay)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

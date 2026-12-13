@@ -20,7 +20,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,6 +82,9 @@ type Relay struct {
 	// The credentials it holds, their tokens today, and the transports its http calls use (http.go).
 	secrets     map[string]*heldSecret
 	secretInfos []protocol.SecretInfo
+	scrubForms  []scrubForm     // every form of every credential, longest first
+	bound       []boundHost     // where credentials are sent
+	boundSet    map[string]bool // the same, host:port
 	usage       *usageBook
 	now         func() time.Time
 	maxAnswer   int64
@@ -118,7 +123,22 @@ func New(cfg Config) (*Relay, error) {
 		return nil, err
 	}
 	r := &Relay{cfg: cfg, allow: rules, key: key, secrets: held, secretInfos: infos, usage: usage, now: time.Now,
-		maxAnswer: protocol.MaxHTTPAnswerBody, transports: map[string]*http.Transport{}}
+		maxAnswer: protocol.MaxHTTPAnswerBody, transports: map[string]*http.Transport{}, boundSet: map[string]bool{}}
+	for _, h := range held {
+		for _, f := range h.scrub {
+			r.scrubForms = append(r.scrubForms, scrubForm{f, h.Name})
+		}
+		for k := range h.hosts {
+			hp := k[strings.Index(k, "://")+3:]
+			if !r.boundSet[hp] {
+				r.boundSet[hp] = true
+				host, port, _ := net.SplitHostPort(hp)
+				n, _ := strconv.Atoi(port)
+				r.bound = append(r.bound, boundHost{host, n})
+			}
+		}
+	}
+	sort.SliceStable(r.scrubForms, func(i, j int) bool { return len(r.scrubForms[i].form) > len(r.scrubForms[j].form) })
 	if b, err := os.ReadFile(filepath.Join(cfg.StateDir, "certificate.json")); err == nil {
 		var c protocol.Certificate
 		if json.Unmarshal(b, &c) == nil && string(c.PublicKey) == string(key.Public().(ed25519.PublicKey)) {
@@ -303,6 +323,13 @@ func (r *Relay) control(s net.Conn) {
 func (r *Relay) connect(s net.Conn, o protocol.Open) {
 	started := time.Now()
 	log := r.cfg.Log.With("call", o.Call, "target", o.Target, "address", o.Address())
+	if r.boundTo(o.Host, o.Port) {
+		// No tunnel may read back what a credential's call left there.
+		_ = protocol.WriteLine(s, protocol.Opened{Code: "not_allowed", Error: hostPort(o.Host, o.Port) +
+			" is reached only through calls the relay makes itself (it is bound to a credential)"})
+		log.Warn("refused", "outcome", "not_allowed", "bound_to_a_credential", true)
+		return
+	}
 	addr, ok := r.allowed(o.Host, o.Port)
 	if !ok {
 		_ = protocol.WriteLine(s, protocol.Opened{Code: "not_allowed",

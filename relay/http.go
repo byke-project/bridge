@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/byke-project/bridge/protocol"
 )
@@ -105,13 +106,7 @@ func (r *Relay) mayReach(host string, port int) bool {
 	if _, ok := r.allowed(host, port); ok {
 		return true
 	}
-	hp := hostPort(host, port)
-	for _, h := range r.secrets {
-		if h.hosts[hp] {
-			return true
-		}
-	}
-	return false
+	return r.boundSet[hostPort(host, port)]
 }
 
 // httpCall checks one call and, if every check passes, makes it.
@@ -161,6 +156,11 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 
 	// The credentials its header values name, each held by the relay.
 	var held []*heldSecret
+	type filled struct {
+		h      *heldSecret
+		header string
+	}
+	var fills []filled
 	for _, kv := range call.Headers {
 		if placeholder.MatchString(kv[0]) {
 			return refuse("not_allowed", "a credential is filled in a header's value only, never its name")
@@ -173,6 +173,7 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 			if h == nil {
 				return refuse("unknown_secret", "this relay holds no credential named "+m[1])
 			}
+			fills = append(fills, filled{h, kv[0]})
 			if !contains(res.answer.Secrets, h.Name) {
 				res.answer.Secrets = append(res.answer.Secrets, h.Name)
 				held = append(held, h)
@@ -186,7 +187,7 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 		return out
 	}
 
-	// The host: each credential's own hosts; with none, the allow list.
+	// The host: each credential's own (scheme included); with none, the allow list.
 	dialTo := res.host
 	if len(held) == 0 {
 		addr, ok := r.allowed(u.Hostname(), portN)
@@ -196,8 +197,18 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 		dialTo = addr
 	}
 	for _, h := range held {
-		if !h.hosts[res.host] {
-			return refuse2("secret_host", fmt.Sprintf("%s is sent only to %s", h.Name, strings.Join(h.info().Hosts, ", ")))
+		if h.hosts[scheme+"://"+res.host] {
+			continue
+		}
+		other := map[string]string{"http": "https", "https": "http"}[scheme]
+		if h.hosts[other+"://"+res.host] {
+			return refuse2("secret_host", fmt.Sprintf("%s is sent to %s over %s only", h.Name, res.host, other))
+		}
+		return refuse2("secret_host", fmt.Sprintf("%s is sent only to %s", h.Name, strings.Join(h.Hosts, ", ")))
+	}
+	for _, f := range fills {
+		if !f.h.headers[strings.ToLower(f.header)] {
+			return refuse2("secret_header", fmt.Sprintf("%s is filled in only in %s", f.h.Name, strings.Join(f.h.Headers, ", ")))
 		}
 	}
 	for _, h := range held {
@@ -205,11 +216,23 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 			continue
 		}
 		if !plainPath(u) {
-			return refuse2("secret_path", fmt.Sprintf("%s is bound to paths, and this one has a . or .. segment or an escaped slash", h.Name))
+			return refuse2("secret_path", fmt.Sprintf("%s is bound to paths, and this one has a . or .. segment, an escaped "+
+				"slash or a ;", h.Name))
 		}
 		if !h.pathAllows(res.method, u) {
 			return refuse2("secret_path", fmt.Sprintf("%s is sent only with %s, not with %s %s", h.Name,
 				strings.Join(h.info().Paths, ", "), res.method, u.Path))
+		}
+	}
+	// A call carrying credentials trusts only theirs (one authority for them all), never the one byke sends.
+	ca := call.CA
+	if len(held) > 0 {
+		ca = held[0].CA
+		for _, h := range held[1:] {
+			if h.CA != ca {
+				return refuse2("invalid_request", fmt.Sprintf("%s and %s trust different certificate authorities: send them in "+
+					"separate calls", held[0].Name, h.Name))
+			}
 		}
 	}
 
@@ -229,32 +252,63 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 			h.bucket.give()
 		}
 	}
+	facts := readBody(body)
 	var asked string
 	for _, h := range held {
-		if len(h.Models) == 0 {
+		if len(h.Models) == 0 || len(body) == 0 {
 			continue
 		}
-		model, isJSON, single := bodyModel(body, headerValue(call.Headers, "Content-Type"))
-		if !isJSON {
-			continue
+		var why string
+		switch {
+		case !facts.strict:
+			why = "its calls' bodies must be strict JSON, and this one isn't"
+		case !facts.object || len(facts.models) != 1 || !facts.modelExact || facts.models[0] == "":
+			why = "and this body names no single model it can read"
+		case !contains(h.Models, facts.models[0]):
+			why = fmt.Sprintf("not %q", facts.models[0])
 		}
-		if !single || !contains(h.Models, model) {
+		if why != "" {
 			giveBack()
-			what := fmt.Sprintf("not %q", model)
-			if !single {
-				what = "and the body names no single model it can read"
-			}
-			return refuse2("model_not_allowed", fmt.Sprintf("%s may be used only with %s, %s", h.Name, strings.Join(h.Models, ", "), what))
+			return refuse2("model_not_allowed", fmt.Sprintf("%s may be used only with %s: %s", h.Name, strings.Join(h.Models, ", "), why))
 		}
-		asked = model
+		asked = facts.models[0]
 	}
+	var capped []*heldSecret
 	for _, h := range held {
-		if h.TokensPerDay > 0 && r.usage.spent(h.Name, now) >= h.TokensPerDay {
-			giveBack()
-			return refuse2("token_cap", fmt.Sprintf("%s has used its %d tokens for today: it can be used again after midnight UTC",
-				h.Name, h.TokensPerDay))
+		if h.TokensPerDay > 0 {
+			capped = append(capped, h)
 		}
 	}
+	var reserved int64
+	if len(capped) > 0 {
+		if facts.stream && !facts.usageAsked {
+			giveBack()
+			return refuse2("token_cap", fmt.Sprintf("%s has a daily token cap: a streamed call must ask for its usage "+
+				"(stream_options.include_usage)", capped[0].Name))
+		}
+		reserved = facts.maxTokens
+		if reserved <= 0 {
+			reserved = defaultReservedTokens
+		}
+		reserved += int64(len(body) / 4)
+		if over := r.usage.reserve(capped, reserved, now); over != nil {
+			giveBack()
+			return refuse2("token_cap", fmt.Sprintf("%s's %d tokens for today (UTC) are used up, or this call (up to %d tokens) "+
+				"would go over them", over.Name, over.TokensPerDay, reserved))
+		}
+	}
+	// charged is what a capped credential is charged when the call ends: its reservation, unless the answer says less.
+	charged := reserved
+	settled := false
+	settle := func() {
+		if !settled && len(capped) > 0 {
+			settled = true
+			if err := r.usage.settle(capped, reserved, charged, r.now()); err != nil {
+				r.cfg.Log.Warn("the credentials' tokens today were not kept", "error", err.Error())
+			}
+		}
+	}
+	defer settle()
 
 	// The request, its credentials filled in.
 	timeout := time.Duration(call.TimeoutMs) * time.Millisecond
@@ -265,50 +319,37 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), dialPinKey{},
 		dialPin{asked: net.JoinHostPort(u.Hostname(), port), dial: dialTo}), timeout)
 	defer cancel()
+	notSent := func(code, msg string) httpResult {
+		giveBack()
+		charged = 0
+		return refuse2(code, msg)
+	}
 	req, err := http.NewRequestWithContext(ctx, res.method, call.URL, bytes.NewReader(body))
 	if err != nil {
-		giveBack()
-		return refuse2("invalid_request", "the request can't be made: "+reason(err))
+		return notSent("invalid_request", "the request can't be made: "+reason(err))
 	}
 	for _, kv := range call.Headers {
 		req.Header.Add(kv[0], placeholder.ReplaceAllStringFunc(kv[1], func(m string) string {
 			return r.secrets[placeholder.FindStringSubmatch(m)[1]].Value
 		}))
 	}
-	if len(held) > 0 {
-		// The relay asks for gzip itself and reads it, so the answer it scrubs is the answer as written.
-		req.Header.Del("Accept-Encoding")
+	// To a credential's host, the answer must come whole and as written, at the path and method checked: the relay
+	// asks for gzip itself and reads it, and drops what would ask for a part, or another path or method.
+	guarded := len(held) > 0 || r.boundTo(u.Hostname(), portN)
+	if guarded {
+		for _, h := range guardedHeaders {
+			req.Header.Del(h)
+		}
 	}
-	transport, err := r.httpTransport(call.CA)
+	transport, err := r.httpTransport(ca)
 	if err != nil {
-		giveBack()
-		return refuse2("invalid_request", err.Error())
+		return notSent("invalid_request", err.Error())
 	}
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse // a redirect is answered as it is, never followed
 	}}
-
-	var forms []string
-	for _, h := range held {
-		forms = append(forms, h.scrub...)
-	}
-	sort.SliceStable(forms, func(i, j int) bool { return len(forms[i]) > len(forms[j]) })
-	names := map[string]string{}
-	for _, h := range held {
-		for _, f := range h.scrub {
-			if _, ok := names[f]; !ok {
-				names[f] = h.Name
-			}
-		}
-	}
-	scrub := func(b []byte) []byte {
-		for _, f := range forms {
-			b = bytes.ReplaceAll(b, []byte(f), []byte("[bridge."+names[f]+"]"))
-		}
-		return b
-	}
 	fail := func(code, msg string) httpResult {
-		msg = string(scrub([]byte(msg)))
+		msg = string(r.scrub([]byte(msg)))
 		res.answer = protocol.HTTPAnswer{Code: code, Error: msg, Secrets: secrets}
 		res.errorMsg = msg
 		return res
@@ -316,6 +357,9 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if neverSent(err) {
+			charged = 0
+		}
 		return fail(failCode(ctx, err), "the request to "+res.host+" failed: "+reason(unwrapURL(err)))
 	}
 	defer resp.Body.Close()
@@ -329,13 +373,13 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 	if int64(len(got)) > r.maxAnswer {
 		return fail("too_large", fmt.Sprintf("the answer is larger than %d MiB", r.maxAnswer>>20))
 	}
-	if ce := resp.Header.Get("Content-Encoding"); len(held) > 0 && ce != "" && !strings.EqualFold(ce, "identity") {
+	if ce := resp.Header.Get("Content-Encoding"); guarded && ce != "" && !strings.EqualFold(ce, "identity") {
 		return fail("encoded_answer", fmt.Sprintf("the answer came encoded (%s), so the relay can't check it for credentials: "+
 			"it was not passed on", ce))
 	}
 
-	// The answer, scrubbed.
-	res.body = scrub(got)
+	// The answer, every credential the relay holds scrubbed from it.
+	res.body = r.scrub(got)
 	res.answer = protocol.HTTPAnswer{Status: resp.StatusCode, Secrets: secrets}
 	keys := make([]string, 0, len(resp.Header))
 	for k := range resp.Header {
@@ -347,32 +391,108 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 			if k == "Content-Length" && len(res.body) != len(got) {
 				v = strconv.Itoa(len(res.body))
 			}
-			res.answer.Headers = append(res.answer.Headers, [2]string{k, string(scrub([]byte(v)))})
+			res.answer.Headers = append(res.answer.Headers, [2]string{k, string(r.scrub([]byte(v)))})
 		}
 	}
 
-	// An LLM-aware credential: the model and tokens, counted against the day's cap.
-	var aware, capped []string
+	// An LLM-aware credential: the model and tokens; a capped one is charged what the answer says it used (its
+	// reservation when the answer says nothing and the relay couldn't read the call's body).
+	aware := false
 	for _, h := range held {
-		if h.llmAware() {
-			aware = append(aware, h.Name)
-		}
-		if h.TokensPerDay > 0 {
-			capped = append(capped, h.Name)
-		}
+		aware = aware || h.llmAware()
 	}
-	if len(aware) > 0 {
+	if aware {
 		use := readUsage(got)
 		res.answer.Model = use.model
 		if res.answer.Model == "" {
 			res.answer.Model = asked
 		}
 		res.answer.PromptTokens, res.answer.CompletionTokens = use.prompt, use.completion
-		if err := r.usage.add(capped, use.prompt+use.completion, r.now()); err != nil {
-			r.cfg.Log.Warn("the credentials' tokens today were not kept", "error", err.Error())
+		switch {
+		case use.prompt+use.completion > 0:
+			charged = use.prompt + use.completion
+		case facts.strict || len(body) == 0:
+			charged = 0
 		}
 	}
 	return res
+}
+
+// defaultReservedTokens is what a capped call reserves for its answer when its body declares no maximum.
+const defaultReservedTokens = 8192
+
+// guardedHeaders are dropped from a call to a credential's host: the relay's own Accept-Encoding goes instead (so the
+// answer is readable to scrub), and nothing may ask for part of an answer or another method or path than checked.
+var guardedHeaders = []string{"Accept-Encoding", "Range", "If-Range", "X-HTTP-Method-Override", "X-HTTP-Method",
+	"X-Method-Override", "X-Original-URL", "X-Rewrite-URL"}
+
+// scrub replaces every credential the relay holds, in every form it may take, with [bridge.NAME].
+func (r *Relay) scrub(b []byte) []byte {
+	for _, f := range r.scrubForms {
+		if bytes.Contains(b, []byte(f.form)) {
+			b = bytes.ReplaceAll(b, []byte(f.form), []byte("[bridge."+f.name+"]"))
+		}
+	}
+	return b
+}
+
+type scrubForm struct{ form, name string }
+
+// boundTo says whether host:port is where a credential is sent: by its name, or by an address its name resolves to.
+func (r *Relay) boundTo(host string, port int) bool {
+	if r.boundSet[hostPort(host, port)] {
+		return true
+	}
+	var target []net.IP
+	looked := false
+	for _, b := range r.bound {
+		if b.port != port {
+			continue
+		}
+		if !looked {
+			target, looked = lookup(host), true
+		}
+		for _, ip := range lookup(b.host) {
+			for _, t := range target {
+				if ip.Equal(t) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+type boundHost struct {
+	host string
+	port int
+}
+
+func lookup(host string) []net.IP {
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addrs, _ := net.DefaultResolver.LookupIPAddr(ctx, host)
+	out := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		out = append(out, a.IP)
+	}
+	return out
+}
+
+// neverSent: the request failed before it could reach the server (dialling, or its certificate refused).
+func neverSent(err error) bool {
+	var op *net.OpError
+	if errors.As(err, &op) && (op.Op == "dial" || op.Op == "proxyconnect") {
+		return true
+	}
+	var verify *tls.CertificateVerificationError
+	var unknown x509.UnknownAuthorityError
+	var name x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	return errors.As(err, &verify) || errors.As(err, &unknown) || errors.As(err, &name) || errors.As(err, &invalid)
 }
 
 // dialPin is where a call's checks said to dial its host:port (a network rule's address, not the name again).
@@ -420,36 +540,72 @@ func (r *Relay) httpTransport(ca string) (*http.Transport, error) {
 	return t, nil
 }
 
-// bodyModel reads a JSON body's top-level "model": the body is JSON (it parses, or its Content-Type says so), and it
-// names exactly one model as a string.
-func bodyModel(body []byte, contentType string) (model string, isJSON, single bool) {
-	t := bytes.TrimSpace(body)
-	saysJSON := strings.Contains(strings.ToLower(contentType), "json")
-	if len(t) == 0 || !json.Valid(t) {
-		return "", saysJSON && len(t) > 0, false
+// bodyFacts are what the relay reads in a call's body to check models and the token cap.
+type bodyFacts struct {
+	// strict: non-empty, UTF-8, no byte order mark, and JSON as the standard says (no NaN, no Infinity).
+	strict bool
+	object bool
+	// models are the values of every top-level key that reads "model" in any case; modelExact, that each is "model".
+	models     []string
+	modelExact bool
+	// stream: a "stream" key whose value isn't false or null; usageAsked: stream_options.include_usage is true.
+	stream, usageAsked bool
+	// maxTokens is the largest max_tokens, max_completion_tokens or max_output_tokens it declares (0: none).
+	maxTokens int64
+}
+
+func readBody(body []byte) (f bodyFacts) {
+	f.modelExact = true
+	if len(body) == 0 || !utf8.Valid(body) || bytes.HasPrefix(body, []byte("\xef\xbb\xbf")) || !json.Valid(body) {
+		return f
 	}
-	dec := json.NewDecoder(bytes.NewReader(t))
+	f.strict = true
+	dec := json.NewDecoder(bytes.NewReader(body))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return "", true, false
+		return f
 	}
-	n := 0
+	f.object = true
+	sawFalse := false
 	for dec.More() {
 		k, err := dec.Token()
 		if err != nil {
-			return "", true, false
+			return f
 		}
+		key, _ := k.(string)
 		var raw json.RawMessage
 		if err := dec.Decode(&raw); err != nil {
-			return "", true, false
+			return f
 		}
-		if k == "model" {
-			n++
-			if json.Unmarshal(raw, &model) != nil {
-				return "", true, false
+		v := strings.TrimSpace(string(raw))
+		switch {
+		case strings.EqualFold(key, "model"):
+			var m string
+			_ = json.Unmarshal(raw, &m)
+			f.models = append(f.models, m)
+			f.modelExact = f.modelExact && key == "model"
+		case strings.EqualFold(key, "stream"):
+			f.stream = f.stream || v != "false" && v != "null"
+		case strings.EqualFold(key, "stream_options"):
+			var opts map[string]json.RawMessage
+			_ = json.Unmarshal(raw, &opts)
+			for ok, ov := range opts {
+				if strings.EqualFold(ok, "include_usage") {
+					if strings.TrimSpace(string(ov)) == "true" {
+						f.usageAsked = true
+					} else {
+						sawFalse = true
+					}
+				}
+			}
+		case strings.EqualFold(key, "max_tokens") || strings.EqualFold(key, "max_completion_tokens") ||
+			strings.EqualFold(key, "max_output_tokens"):
+			if n, err := strconv.ParseFloat(strings.Trim(v, `"`), 64); err == nil && n > 0 {
+				f.maxTokens = max(f.maxTokens, int64(math.Min(math.Ceil(n), math.MaxInt64/2)))
 			}
 		}
 	}
-	return model, true, n == 1 && model != ""
+	f.usageAsked = f.usageAsked && !sawFalse
+	return f
 }
 
 type llmUsage struct {
@@ -524,15 +680,6 @@ func unwrapURL(err error) error {
 		return ue.Err
 	}
 	return err
-}
-
-func headerValue(headers [][2]string, name string) string {
-	for _, kv := range headers {
-		if strings.EqualFold(kv[0], name) {
-			return kv[1]
-		}
-	}
-	return ""
 }
 
 func contains(list []string, s string) bool {

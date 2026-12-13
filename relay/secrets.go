@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,8 +24,12 @@ import (
 type Secret struct {
 	Name  string
 	Value string
-	// Hosts are the only host:port it is ever sent to (required).
+	// Hosts are the only places it is ever sent to (required): host:port (https only), or http://host:port.
 	Hosts []string
+	// Headers are the only header names it is filled into, case-insensitive (none: Authorization, X-API-Key, api-key).
+	Headers []string
+	// CA is the authority (PEM) its hosts' certificates chain to ("": the system's); a call carrying it ignores byke's.
+	CA string
 	// Paths, when set, are the only "METHOD /path" it is sent with; a path ending in * matches any path it starts.
 	Paths []string
 	// RPM is its requests per minute (0: 120).
@@ -44,16 +49,23 @@ const (
 var (
 	secretName  = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 	placeholder = regexp.MustCompile(protocol.PlaceholderPattern)
-	// secretSuffixes are the settings a credential's name is followed by in the environment.
-	secretSuffixes = []string{"_FILE", "_HOSTS", "_PATHS", "_RPM", "_MODELS", "_TOKENS_PER_DAY"}
+	// secretSuffixes are the settings a credential's name is followed by in the environment ("": its value).
+	secretSuffixes = []string{"", "_FILE", "_HOSTS", "_HEADERS", "_CA_FILE", "_PATHS", "_RPM", "_MODELS", "_TOKENS_PER_DAY"}
+	// defaultHeaders are the headers a credential is filled into when it names none.
+	defaultHeaders = []string{"Authorization", "X-API-Key", "api-key"}
 )
 
 // SecretsFromEnv reads the credentials BYKE_BRIDGE_SECRETS names: for each NAME, BYKE_BRIDGE_SECRET_<NAME> (or _FILE,
-// one trailing newline trimmed), _HOSTS (required), and the optional _PATHS, _RPM, _MODELS and _TOKENS_PER_DAY.
+// one trailing newline trimmed), _HOSTS (required), and the optional _HEADERS, _CA_FILE, _PATHS, _RPM, _MODELS and
+// _TOKENS_PER_DAY.
 // Its errors name settings, never values.
 func SecretsFromEnv(getenv func(string) string, readFile func(string) ([]byte, error)) ([]Secret, error) {
 	var out []Secret
-	for _, name := range splitList(getenv("BYKE_BRIDGE_SECRETS")) {
+	list := splitList(getenv("BYKE_BRIDGE_SECRETS"))
+	if err := checkClashes(list); err != nil {
+		return nil, err
+	}
+	for _, name := range list {
 		if !secretName.MatchString(name) {
 			return nil, fmt.Errorf("BYKE_BRIDGE_SECRETS: %q is not a credential's name (letters, digits and _ only)", name)
 		}
@@ -76,6 +88,14 @@ func SecretsFromEnv(getenv func(string) string, readFile func(string) ([]byte, e
 			return nil, fmt.Errorf("credential %s has no value: set %s, or %s_FILE to a file holding it", name, p, p)
 		}
 		s.Hosts = splitList(getenv(p + "_HOSTS"))
+		s.Headers = splitList(getenv(p + "_HEADERS"))
+		if file := strings.TrimSpace(getenv(p + "_CA_FILE")); file != "" {
+			b, err := readFile(file)
+			if err != nil {
+				return nil, fmt.Errorf("credential %s: %s_CA_FILE could not be read: %v", name, p, err)
+			}
+			s.CA = string(b)
+		}
 		s.Paths = splitList(getenv(p + "_PATHS"))
 		s.Models = splitList(getenv(p + "_MODELS"))
 		if v := strings.TrimSpace(getenv(p + "_RPM")); v != "" {
@@ -100,12 +120,28 @@ func SecretsFromEnv(getenv func(string) string, readFile func(string) ([]byte, e
 	return out, nil
 }
 
+// checkClashes refuses two names whose settings would share a variable (X and X_RPM: BYKE_BRIDGE_SECRET_X_RPM).
+func checkClashes(names []string) error {
+	setBy := map[string]string{}
+	for _, name := range names {
+		for _, suffix := range secretSuffixes {
+			v := "BYKE_BRIDGE_SECRET_" + name + suffix
+			if other, ok := setBy[v]; ok && other != name {
+				return fmt.Errorf("credentials %s and %s clash (%s would set both): rename one", other, name, v)
+			}
+			setBy[v] = name
+		}
+	}
+	return nil
+}
+
 // heldSecret is a credential as the relay checks it.
 type heldSecret struct {
 	Secret
-	hosts  map[string]bool // host:port, the host in lower case
-	paths  []pathRule
-	bucket *bucket
+	hosts   map[string]bool // scheme://host:port, the host in lower case
+	headers map[string]bool // lower case
+	paths   []pathRule
+	bucket  *bucket
 	// scrub are the forms an answer may carry it in, each replaced by [bridge.NAME].
 	scrub []string
 }
@@ -119,11 +155,6 @@ type pathRule struct {
 func (h *heldSecret) llmAware() bool { return len(h.Models) > 0 || h.TokensPerDay > 0 }
 
 func (h *heldSecret) info() protocol.SecretInfo {
-	hosts := make([]string, 0, len(h.hosts))
-	for k := range h.hosts {
-		hosts = append(hosts, k)
-	}
-	sort.Strings(hosts)
 	var paths []string
 	for _, p := range h.paths {
 		s := p.method + " " + p.path
@@ -132,22 +163,18 @@ func (h *heldSecret) info() protocol.SecretInfo {
 		}
 		paths = append(paths, s)
 	}
-	return protocol.SecretInfo{Name: h.Name, Hosts: hosts, Paths: paths, RPM: h.RPM, Models: h.Models, TokensPerDay: h.TokensPerDay}
+	return protocol.SecretInfo{Name: h.Name, Hosts: h.Hosts, Headers: h.Headers, CA: h.CA != "", Paths: paths, RPM: h.RPM,
+		Models: h.Models, TokensPerDay: h.TokensPerDay}
 }
 
 // compileSecrets checks a relay's credentials and readies them; its errors name settings, never values.
 func compileSecrets(list []Secret) (map[string]*heldSecret, []protocol.SecretInfo, error) {
-	named := map[string]bool{}
+	names := make([]string, 0, len(list))
 	for _, s := range list {
-		named[s.Name] = true
+		names = append(names, s.Name)
 	}
-	for name := range named {
-		for _, suffix := range secretSuffixes {
-			if named[name+suffix] {
-				return nil, nil, fmt.Errorf("credentials %s and %s clash (BYKE_BRIDGE_SECRET_%s%s would set both): rename one",
-					name, name+suffix, name, suffix)
-			}
-		}
+	if err := checkClashes(names); err != nil {
+		return nil, nil, err
 	}
 	held := map[string]*heldSecret{}
 	var infos []protocol.SecretInfo
@@ -166,17 +193,30 @@ func compileSecrets(list []Secret) (map[string]*heldSecret, []protocol.SecretInf
 		if strings.IndexFunc(s.Value, func(c rune) bool { return c < 0x20 && c != '\t' || c == 0x7f }) >= 0 {
 			return nil, nil, fmt.Errorf("credential %s: its value holds a line break or another control character", s.Name)
 		}
-		h := &heldSecret{Secret: s, hosts: map[string]bool{}}
+		h := &heldSecret{Secret: s, hosts: map[string]bool{}, headers: map[string]bool{}}
 		if len(s.Hosts) == 0 {
 			return nil, nil, fmt.Errorf("credential %s needs its hosts (%s_HOSTS=host:port,…): the only places it is ever sent", s.Name, env)
 		}
-		for _, hp := range s.Hosts {
-			host, port, err := net.SplitHostPort(strings.TrimSpace(hp))
-			n, perr := strconv.Atoi(port)
-			if err != nil || host == "" || strings.ContainsAny(host, "*/") || perr != nil || n < 1 || n > 65535 {
-				return nil, nil, fmt.Errorf("credential %s: its host %q is not host:port (one name or address, and a port 1-65535)", s.Name, hp)
+		h.Hosts = nil
+		for _, written := range s.Hosts {
+			written = strings.TrimSpace(written)
+			scheme, hp, err := parseBinding(written)
+			if err != nil {
+				return nil, nil, fmt.Errorf("credential %s: its host %q %v", s.Name, written, err)
 			}
-			h.hosts[hostPort(host, n)] = true
+			h.hosts[scheme+"://"+hp] = true
+			h.Hosts = append(h.Hosts, written)
+		}
+		h.Headers = nil
+		for _, name := range orDefault(s.Headers, defaultHeaders) {
+			if name = strings.TrimSpace(name); !isToken(name) {
+				return nil, nil, fmt.Errorf("credential %s: its header %q is not a header's name", s.Name, name)
+			}
+			h.headers[strings.ToLower(name)] = true
+			h.Headers = append(h.Headers, name)
+		}
+		if strings.TrimSpace(s.CA) != "" && !x509.NewCertPool().AppendCertsFromPEM([]byte(s.CA)) {
+			return nil, nil, fmt.Errorf("credential %s: its certificate authority (%s_CA_FILE) is not PEM certificates", s.Name, env)
 		}
 		for _, p := range s.Paths {
 			f := strings.Fields(p)
@@ -236,6 +276,30 @@ func scrubForms(value string) []string {
 	return out
 }
 
+// parseBinding reads a credential's host: host:port (https only) or http://host:port (https:// may be written too).
+func parseBinding(written string) (scheme, hp string, err error) {
+	scheme, rest := "https", written
+	if i := strings.Index(written, "://"); i >= 0 {
+		scheme, rest = strings.ToLower(written[:i]), written[i+3:]
+		if scheme != "http" && scheme != "https" {
+			return "", "", errors.New("names a scheme other than http:// or https://")
+		}
+	}
+	host, port, err := net.SplitHostPort(rest)
+	n, perr := strconv.Atoi(port)
+	if err != nil || host == "" || strings.ContainsAny(host, "*/?#@") || perr != nil || n < 1 || n > 65535 {
+		return "", "", errors.New("is not host:port or http://host:port (one name or address, and a port 1-65535)")
+	}
+	return scheme, hostPort(host, n), nil
+}
+
+func orDefault(list, def []string) []string {
+	if len(list) == 0 {
+		return def
+	}
+	return list
+}
+
 // pathAllows says whether a credential bound to paths may be sent with method to u.
 func (h *heldSecret) pathAllows(method string, u *url.URL) bool {
 	if len(h.paths) == 0 {
@@ -253,10 +317,11 @@ func (h *heldSecret) pathAllows(method string, u *url.URL) bool {
 	return false
 }
 
-// plainPath: a path with no . or .. segment and no escaped slash, so the server reads it as the relay matched it.
+// plainPath: a path with no . or .. segment, no escaped slash and no ; (a segment's parameters), so the server reads
+// it as the relay matched it.
 func plainPath(u *url.URL) bool {
 	esc := strings.ToLower(u.EscapedPath())
-	if strings.Contains(esc, "%2f") || strings.Contains(esc, "%5c") || strings.Contains(u.Path, `\`) {
+	if strings.Contains(esc, "%2f") || strings.Contains(esc, "%5c") || strings.ContainsAny(u.Path, `\;`) {
 		return false
 	}
 	for _, seg := range strings.Split(u.Path, "/") {
@@ -331,12 +396,14 @@ func (b *bucket) give() {
 	b.mu.Unlock()
 }
 
-// usageBook keeps each credential's tokens for the UTC day, in the state directory, so a restart keeps them.
+// usageBook keeps each credential's tokens for the UTC day, in the state directory, so a restart keeps them; and,
+// in memory, the tokens reserved by calls still on their way.
 type usageBook struct {
-	mu   sync.Mutex
-	path string
-	day  string
-	used map[string]int64
+	mu       sync.Mutex
+	path     string
+	day      string
+	used     map[string]int64
+	inFlight map[string]int64
 }
 
 type usageFile struct {
@@ -345,7 +412,7 @@ type usageFile struct {
 }
 
 func openUsage(path string) (*usageBook, error) {
-	u := &usageBook{path: path, used: map[string]int64{}}
+	u := &usageBook{path: path, used: map[string]int64{}, inFlight: map[string]int64{}}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return u, nil
@@ -367,6 +434,12 @@ func openUsage(path string) (*usageBook, error) {
 
 func utcDay(now time.Time) string { return now.UTC().Format("2006-01-02") }
 
+func (u *usageBook) today(now time.Time) {
+	if day := utcDay(now); u.day != day {
+		u.day, u.used = day, map[string]int64{}
+	}
+}
+
 // spent is name's tokens on now's UTC day.
 func (u *usageBook) spent(name string, now time.Time) int64 {
 	u.mu.Lock()
@@ -377,18 +450,38 @@ func (u *usageBook) spent(name string, now time.Time) int64 {
 	return u.used[name]
 }
 
-// add counts n tokens to each name on now's UTC day, and keeps the book (written whole, then renamed into place).
-func (u *usageBook) add(names []string, n int64, now time.Time) error {
-	if len(names) == 0 || n <= 0 {
+// reserve sets n tokens aside for each capped credential, if spent, reserved and n stay within its cap; else it names
+// the first that would go over.
+func (u *usageBook) reserve(capped []*heldSecret, n int64, now time.Time) *heldSecret {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.today(now)
+	for _, h := range capped {
+		if spent := u.used[h.Name]; spent >= h.TokensPerDay || spent+u.inFlight[h.Name]+n > h.TokensPerDay {
+			return h
+		}
+	}
+	for _, h := range capped {
+		u.inFlight[h.Name] += n
+	}
+	return nil
+}
+
+// settle ends a reservation of n: charged tokens are counted, and the book is kept (written whole, then renamed into
+// place).
+func (u *usageBook) settle(capped []*heldSecret, reserved, charged int64, now time.Time) error {
+	if len(capped) == 0 {
 		return nil
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if day := utcDay(now); u.day != day {
-		u.day, u.used = day, map[string]int64{}
+	u.today(now)
+	for _, h := range capped {
+		u.inFlight[h.Name] = max(0, u.inFlight[h.Name]-reserved)
+		u.used[h.Name] += max(0, charged)
 	}
-	for _, name := range names {
-		u.used[name] += n
+	if charged <= 0 {
+		return nil
 	}
 	b, _ := json.Marshal(usageFile{Day: u.day, Tokens: u.used})
 	tmp := u.path + ".tmp"
