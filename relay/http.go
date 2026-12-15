@@ -328,10 +328,15 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 	if err != nil {
 		return notSent("invalid_request", "the request can't be made: "+reason(err))
 	}
+	// callForms: the cookie values this call sends and its answer sets, scrubbed from that answer even if a call in
+	// parallel has replaced them in the jar by then.
+	var callForms []scrubForm
 	for _, kv := range call.Headers {
-		req.Header.Add(kv[0], placeholder.ReplaceAllStringFunc(kv[1], func(m string) string {
-			return r.secrets[placeholder.FindStringSubmatch(m)[1]].Value
-		}))
+		v, ok, sent := r.fill(kv[1], u, now)
+		callForms = append(callForms, sent...)
+		if ok {
+			req.Header.Add(kv[0], v)
+		}
 	}
 	// To a credential's host, the answer must come whole and as written, at the path and method checked: the relay
 	// asks for gzip itself and reads it, and drops what would ask for a part, or another path or method.
@@ -363,6 +368,15 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 		return fail(failCode(ctx, err), "the request to "+res.host+" failed: "+reason(unwrapURL(err)))
 	}
 	defer resp.Body.Close()
+	// What its hosts set goes into the jars of the cookies credentials the call used (before anything is scrubbed, so
+	// a value it also echoes is scrubbed too), and never back.
+	jarred := false
+	for _, h := range held {
+		if h.jar != nil {
+			jarred = true
+			callForms = append(callForms, r.keepCookies(h, u, resp.Header.Values("Set-Cookie"), o.Call)...)
+		}
+	}
 	if resp.ContentLength > r.maxAnswer {
 		return fail("too_large", fmt.Sprintf("the answer is larger than %d MiB", r.maxAnswer>>20))
 	}
@@ -379,7 +393,7 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 	}
 
 	// The answer, every credential the relay holds scrubbed from it.
-	res.body = r.scrub(got)
+	res.body = scrubWith(r.scrub(got), callForms)
 	res.answer = protocol.HTTPAnswer{Status: resp.StatusCode, Secrets: secrets}
 	keys := make([]string, 0, len(resp.Header))
 	for k := range resp.Header {
@@ -387,11 +401,14 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
+		if jarred && contains(cookieHeaderNames, k) {
+			continue
+		}
 		for _, v := range resp.Header[k] {
 			if k == "Content-Length" && len(res.body) != len(got) {
 				v = strconv.Itoa(len(res.body))
 			}
-			res.answer.Headers = append(res.answer.Headers, [2]string{k, string(r.scrub([]byte(v)))})
+			res.answer.Headers = append(res.answer.Headers, [2]string{k, string(scrubWith(r.scrub([]byte(v)), callForms))})
 		}
 	}
 
@@ -426,9 +443,82 @@ const defaultReservedTokens = 8192
 var guardedHeaders = []string{"Accept-Encoding", "Range", "If-Range", "X-HTTP-Method-Override", "X-HTTP-Method",
 	"X-Method-Override", "X-Original-URL", "X-Rewrite-URL"}
 
-// scrub replaces every credential the relay holds, in every form it may take, with [bridge.NAME].
+// fill fills a header value's {{bridge.NAME}}: a token as it is, a cookies credential with its jar's cookies for u (a
+// Cookie header then tidied: ok false when nothing is left, and the header is not sent). sent are the scrub forms of
+// the cookie values it filled in.
+func (r *Relay) fill(v string, u *url.URL, now time.Time) (out string, ok bool, sent []scrubForm) {
+	jarred := false
+	out = placeholder.ReplaceAllStringFunc(v, func(m string) string {
+		h := r.secrets[placeholder.FindStringSubmatch(m)[1]]
+		if h.jar == nil {
+			return h.Value
+		}
+		jarred = true
+		header, values := h.jar.header(u, now)
+		for _, value := range values {
+			for _, f := range scrubForms(value) {
+				sent = append(sent, scrubForm{f, h.Name})
+			}
+		}
+		return header
+	})
+	if !jarred {
+		return out, true, nil
+	}
+	out, ok = fillCookies(out)
+	return out, ok, sent
+}
+
+// keepCookies keeps what an answer from u set in h's jar, writes the jar file if it changed, and logs each cookie
+// refused (its name and why, never a value). It answers the scrub forms of every value the answer set: that answer
+// is scrubbed of them even if a call in parallel has replaced them in the jar since.
+func (r *Relay) keepCookies(h *heldSecret, u *url.URL, lines []string, call string) []scrubForm {
+	changed, forms, notes := h.jar.update(u, lines, r.now())
+	for _, n := range notes {
+		r.cfg.Log.Warn("cookie refused", "call", call, "credential", h.Name, "cookie", n.cookie, "host", requestHost(u), "why", n.why)
+	}
+	if changed {
+		if forms {
+			r.rebuildScrub()
+		}
+		if err := h.jar.save(); err != nil {
+			r.cfg.Log.Warn("a cookies credential's jar file was not written", "credential", h.Name, "error", err.Error())
+		}
+	}
+	var set []scrubForm
+	for _, v := range setCookieValues(lines) {
+		for _, f := range scrubForms(v) {
+			set = append(set, scrubForm{f, h.Name})
+		}
+	}
+	return set
+}
+
+// scrubWith scrubs b of forms too (the cookie values a call sent and its answer set), longest first.
+func scrubWith(b []byte, forms []scrubForm) []byte {
+	if len(forms) == 0 {
+		return b
+	}
+	sort.SliceStable(forms, func(i, j int) bool { return len(forms[i].form) > len(forms[j].form) })
+	for _, f := range forms {
+		if bytes.Contains(b, []byte(f.form)) {
+			b = bytes.ReplaceAll(b, []byte(f.form), []byte("[bridge."+f.name+"]"))
+		}
+	}
+	return b
+}
+
+// scrub replaces every credential the relay holds, in every form it may take, with [bridge.NAME]: each form in turn,
+// longest first, or (past replacerFrom forms, as a big cookie jar has) in one pass that tries the longest first.
 func (r *Relay) scrub(b []byte) []byte {
-	for _, f := range r.scrubForms {
+	s := r.scrubber.Load()
+	if s == nil {
+		return b
+	}
+	if s.replacer != nil {
+		return []byte(s.replacer.Replace(string(b)))
+	}
+	for _, f := range s.forms {
 		if bytes.Contains(b, []byte(f.form)) {
 			b = bytes.ReplaceAll(b, []byte(f.form), []byte("[bridge."+f.name+"]"))
 		}
@@ -437,6 +527,37 @@ func (r *Relay) scrub(b []byte) []byte {
 }
 
 type scrubForm struct{ form, name string }
+
+// scrubber is how answers are scrubbed now: every token credential's forms and every jar's as it is.
+type scrubber struct {
+	forms    []scrubForm // longest first
+	replacer *strings.Replacer
+}
+
+// replacerFrom is how many forms make one pass cheaper than a pass a form (a jar of many cookies).
+const replacerFrom = 32
+
+// rebuildScrub sets the scrubber anew: at the start, and when a jar's values change.
+func (r *Relay) rebuildScrub() {
+	r.scrubMu.Lock()
+	defer r.scrubMu.Unlock()
+	forms := append([]scrubForm(nil), r.tokenForms...)
+	for _, h := range r.jars {
+		for _, f := range h.jar.scrubForms() {
+			forms = append(forms, scrubForm{f, h.Name})
+		}
+	}
+	sort.SliceStable(forms, func(i, j int) bool { return len(forms[i].form) > len(forms[j].form) })
+	s := &scrubber{forms: forms}
+	if len(forms) > replacerFrom {
+		pairs := make([]string, 0, 2*len(forms))
+		for _, f := range forms {
+			pairs = append(pairs, f.form, "[bridge."+f.name+"]")
+		}
+		s.replacer = strings.NewReplacer(pairs...)
+	}
+	r.scrubber.Store(s)
+}
 
 // boundTo says whether host:port is where a credential is sent: by its name, or by an address its name resolves to.
 func (r *Relay) boundTo(host string, port int) bool {

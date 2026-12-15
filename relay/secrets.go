@@ -38,6 +38,12 @@ type Secret struct {
 	Models []string
 	// TokensPerDay, when set, caps the tokens its answers' usage may total in a UTC day.
 	TokensPerDay int64
+	// Type is "token" (or "": filled in as it is) or "cookies" (since v0.4.0): Value is cookies (a browser
+	// extension's JSON export, a Playwright storageState, a cookies.txt, or name=value; …), and {{bridge.NAME}} in a
+	// Cookie header is filled with those that match the request, kept up to date by what its hosts set.
+	Type string
+	// JarFile, for a cookies credential, is where its cookies are kept between starts ("": in memory only).
+	JarFile string
 }
 
 const (
@@ -50,14 +56,17 @@ var (
 	secretName  = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 	placeholder = regexp.MustCompile(protocol.PlaceholderPattern)
 	// secretSuffixes are the settings a credential's name is followed by in the environment ("": its value).
-	secretSuffixes = []string{"", "_FILE", "_HOSTS", "_HEADERS", "_CA_FILE", "_PATHS", "_RPM", "_MODELS", "_TOKENS_PER_DAY"}
-	// defaultHeaders are the headers a credential is filled into when it names none.
+	secretSuffixes = []string{"", "_FILE", "_HOSTS", "_HEADERS", "_CA_FILE", "_PATHS", "_RPM", "_MODELS", "_TOKENS_PER_DAY",
+		"_TYPE", "_JAR_FILE"}
+	// defaultHeaders are the headers a credential is filled into when it names none; a cookies credential's, Cookie
+	// (and only it).
 	defaultHeaders = []string{"Authorization", "X-API-Key", "api-key"}
+	cookieHeaders  = []string{"Cookie"}
 )
 
 // SecretsFromEnv reads the credentials BYKE_BRIDGE_SECRETS names: for each NAME, BYKE_BRIDGE_SECRET_<NAME> (or _FILE,
-// one trailing newline trimmed), _HOSTS (required), and the optional _HEADERS, _CA_FILE, _PATHS, _RPM, _MODELS and
-// _TOKENS_PER_DAY.
+// one trailing newline trimmed), _HOSTS (required), and the optional _HEADERS, _CA_FILE, _PATHS, _RPM, _MODELS,
+// _TOKENS_PER_DAY, _TYPE (token or cookies) and _JAR_FILE (a cookies credential's).
 // Its errors name settings, never values.
 func SecretsFromEnv(getenv func(string) string, readFile func(string) ([]byte, error)) ([]Secret, error) {
 	var out []Secret
@@ -98,6 +107,8 @@ func SecretsFromEnv(getenv func(string) string, readFile func(string) ([]byte, e
 		}
 		s.Paths = splitList(getenv(p + "_PATHS"))
 		s.Models = splitList(getenv(p + "_MODELS"))
+		s.Type = strings.TrimSpace(getenv(p + "_TYPE"))
+		s.JarFile = strings.TrimSpace(getenv(p + "_JAR_FILE"))
 		if v := strings.TrimSpace(getenv(p + "_RPM")); v != "" {
 			n, err := strconv.Atoi(v)
 			if err != nil || n < 1 {
@@ -142,8 +153,11 @@ type heldSecret struct {
 	headers map[string]bool // lower case
 	paths   []pathRule
 	bucket  *bucket
-	// scrub are the forms an answer may carry it in, each replaced by [bridge.NAME].
+	// scrub are the forms an answer may carry it in, each replaced by [bridge.NAME] (a cookies credential's are its
+	// jar's, as they are now).
 	scrub []string
+	// jar holds a cookies credential's cookies (nil: a token, filled in as it is).
+	jar *cookieJar
 }
 
 type pathRule struct {
@@ -163,8 +177,12 @@ func (h *heldSecret) info() protocol.SecretInfo {
 		}
 		paths = append(paths, s)
 	}
-	return protocol.SecretInfo{Name: h.Name, Hosts: h.Hosts, Headers: h.Headers, CA: h.CA != "", Paths: paths, RPM: h.RPM,
+	info := protocol.SecretInfo{Name: h.Name, Hosts: h.Hosts, Headers: h.Headers, CA: h.CA != "", Paths: paths, RPM: h.RPM,
 		Models: h.Models, TokensPerDay: h.TokensPerDay}
+	if h.jar != nil {
+		info.Type = typeCookies
+	}
+	return info
 }
 
 // compileSecrets checks a relay's credentials and readies them; its errors name settings, never values.
@@ -178,6 +196,8 @@ func compileSecrets(list []Secret) (map[string]*heldSecret, []protocol.SecretInf
 	}
 	held := map[string]*heldSecret{}
 	var infos []protocol.SecretInfo
+	jarFiles := map[string]string{}
+	now := time.Now()
 	for _, s := range list {
 		env := "BYKE_BRIDGE_SECRET_" + s.Name
 		if !secretName.MatchString(s.Name) {
@@ -186,12 +206,25 @@ func compileSecrets(list []Secret) (map[string]*heldSecret, []protocol.SecretInf
 		if held[s.Name] != nil {
 			return nil, nil, fmt.Errorf("credential %s is named twice", s.Name)
 		}
-		if len(s.Value) < minSecretLength {
-			return nil, nil, fmt.Errorf("credential %s: its value is shorter than %d characters (the relay scrubs it from answers, "+
-				"which a shorter one would mangle)", s.Name, minSecretLength)
-		}
-		if strings.IndexFunc(s.Value, func(c rune) bool { return c < 0x20 && c != '\t' || c == 0x7f }) >= 0 {
-			return nil, nil, fmt.Errorf("credential %s: its value holds a line break or another control character", s.Name)
+		typ := strings.ToLower(strings.TrimSpace(s.Type))
+		switch typ {
+		case "", typeToken:
+			typ = typeToken
+			if len(s.Value) < minSecretLength {
+				return nil, nil, fmt.Errorf("credential %s: its value is shorter than %d characters (the relay scrubs it from answers, "+
+					"which a shorter one would mangle)", s.Name, minSecretLength)
+			}
+			if strings.IndexFunc(s.Value, func(c rune) bool { return c < 0x20 && c != '\t' || c == 0x7f }) >= 0 {
+				return nil, nil, fmt.Errorf("credential %s: its value holds a line break or another control character", s.Name)
+			}
+			if s.JarFile != "" {
+				return nil, nil, fmt.Errorf("credential %s: %s_JAR_FILE keeps a cookies credential's cookies, and its %s_TYPE is token",
+					s.Name, env, env)
+			}
+		case typeCookies:
+			// Its value is read once its hosts are (a bare name=value is cookies on each).
+		default:
+			return nil, nil, fmt.Errorf("credential %s: %s_TYPE is token or cookies, not %q", s.Name, env, s.Type)
 		}
 		h := &heldSecret{Secret: s, hosts: map[string]bool{}, headers: map[string]bool{}}
 		if len(s.Hosts) == 0 {
@@ -208,9 +241,17 @@ func compileSecrets(list []Secret) (map[string]*heldSecret, []protocol.SecretInf
 			h.Hosts = append(h.Hosts, written)
 		}
 		h.Headers = nil
-		for _, name := range orDefault(s.Headers, defaultHeaders) {
+		defaults := defaultHeaders
+		if typ == typeCookies {
+			defaults = cookieHeaders
+		}
+		for _, name := range orDefault(s.Headers, defaults) {
 			if name = strings.TrimSpace(name); !isToken(name) {
 				return nil, nil, fmt.Errorf("credential %s: its header %q is not a header's name", s.Name, name)
+			}
+			if typ == typeCookies && !strings.EqualFold(name, "Cookie") {
+				return nil, nil, fmt.Errorf("credential %s: a cookies credential is filled into Cookie only, and %s_HEADERS names %s",
+					s.Name, env, name)
 			}
 			h.headers[strings.ToLower(name)] = true
 			h.Headers = append(h.Headers, name)
@@ -246,7 +287,32 @@ func compileSecrets(list []Secret) (map[string]*heldSecret, []protocol.SecretInf
 			h.Models = append(h.Models, m)
 		}
 		h.bucket = newBucket(h.RPM)
-		h.scrub = scrubForms(s.Value)
+		h.Type = typ
+		if typ == typeCookies {
+			var names []string
+			for k := range h.hosts {
+				host, _, _ := net.SplitHostPort(k[strings.Index(k, "://")+3:])
+				if !contains(names, host) {
+					names = append(names, host)
+				}
+			}
+			sort.Strings(names)
+			jar, err := newCookieJar(s.Name, env, s.Value, s.JarFile, names, now)
+			if err != nil {
+				return nil, nil, err
+			}
+			if s.JarFile != "" {
+				key := filepath.Clean(s.JarFile)
+				if other, ok := jarFiles[key]; ok {
+					return nil, nil, fmt.Errorf("credentials %s and %s keep their cookies in the same jar file (_JAR_FILE): give each its own",
+						other, s.Name)
+				}
+				jarFiles[key] = s.Name
+			}
+			h.jar = jar
+		} else {
+			h.scrub = scrubForms(s.Value)
+		}
 		held[s.Name] = h
 		infos = append(infos, h.info())
 	}

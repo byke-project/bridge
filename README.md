@@ -52,6 +52,8 @@ byke checks its own list too, the targets registered on the Bridges page. A call
   connector names the cluster's certificate authority (`server.tls.ca`), and plain Kafka otherwise.
 - **HTTP with your credentials (since v0.3.0).** The relay can hold a credential and make HTTP requests with it
   itself: see [Keep credentials in your network](#keep-credentials-in-your-network).
+- **Logged-in sites (since v0.4.0).** A credential can be a site's sign-in cookies, kept up to date by the relay: see
+  [Logged-in sites (cookies)](#logged-in-sites-cookies).
 - **Its log.** Every connection, allowed or refused, is written to its log as one JSON line: the call's id, the
   target, the address, the bytes each way, how long it took and how it ended. Set `BYKE_BRIDGE_LOG_FILE` to keep a copy
   in a file. byke keeps the same record on its side, on the bridge's page.
@@ -146,6 +148,75 @@ credentials' names, the status, the bytes, the duration and whether it was refus
 - While the relay is connected, byke can use a credential within its hosts, paths and limits, but never read it. Keep
   the bindings narrow. To withdraw a credential, remove it and restart the relay, or stop the relay.
 
+## Logged-in sites (cookies)
+
+A credential can be the cookies a site signs you in with, instead of a token. byke's HTTP requests then use your
+signed-in session on that site, and the cookies stay with you. Set `_TYPE=cookies`:
+
+```sh
+docker run -d --name byke-bridge --restart unless-stopped \
+  -v byke-bridge:/var/lib/byke-bridge \
+  -v /etc/byke-bridge/portal-cookies.json:/run/secrets/portal-cookies:ro \
+  -e BYKE_BRIDGE_SECRETS=PORTAL \
+  -e BYKE_BRIDGE_SECRET_PORTAL_TYPE=cookies \
+  -e BYKE_BRIDGE_SECRET_PORTAL_FILE=/run/secrets/portal-cookies \
+  -e BYKE_BRIDGE_SECRET_PORTAL_HOSTS=portal.example.com:443,api.portal.example.com:443 \
+  -e BYKE_BRIDGE_SECRET_PORTAL_PATHS="GET /api/*" \
+  -e BYKE_BRIDGE_SECRET_PORTAL_JAR_FILE=/var/lib/byke-bridge/portal-cookies.json \
+  ghcr.io/byke-project/bridge:latest
+```
+
+A request in byke then says `Cookie: {{bridge.PORTAL}}`, or `Cookie: lang=en; {{bridge.PORTAL}}` beside cookies of
+its own.
+
+**Getting the cookies.** Sign in to the site in your browser, then export its cookies in any of these forms, into the
+file `_FILE` names:
+
+- a cookie browser extension's JSON export (an array of cookies, with `expirationDate` or `expires`);
+- a `cookies.txt` (the Netscape format, `#HttpOnly_` lines included), as "cookies.txt" extensions and curl write it;
+- a Playwright `storageState` file (`{"cookies": […]}`);
+- or the `Cookie` header of one of the site's requests, copied from the browser's developer tools (Network tab):
+  `name=value; name2=value2`, with or without `Cookie:`. These become cookies of each `_HOSTS` host, for every path.
+
+Cookies for sites that aren't among `_HOSTS` are left out (the log at start says how many). The relay doesn't start
+when it can't read the value, when none of its cookies is for `_HOSTS`, or when there are more than 300 for them.
+
+**What the relay does with them.**
+
+- `{{bridge.NAME}}` in a `Cookie` header is filled with the cookies that match the request as a browser picks them
+  (RFC 6265): by domain (a host-only cookie goes to its host only, a domain cookie to the names under it too), path,
+  `Secure` (https only) and expiry. Cookies the request names itself stay as they are. When none match, the
+  placeholder goes, and the header too if nothing else is left in it. Only `Cookie` carries it: `_HEADERS` may name
+  `Cookie` only.
+- When the site answers a request that used the credential with `Set-Cookie` (a refreshed session, a new cookie, a
+  sign-out), the relay updates its jar as a browser does, `Max-Age`, `Expires` and deletions included. It refuses a
+  cookie whose `Domain` isn't the request's host or a domain above it, a `Secure` cookie over plain http, a cookie over
+  4 KB, and a `__Host-` or `__Secure-` cookie that breaks its rules. Each refusal is written to its log with the
+  cookie's name, never its value. A cookie with no expiry is kept until the site replaces or deletes it.
+- The answer to such a request never carries `Set-Cookie`, so byke never sees a refreshed value. Every value of 8
+  characters or more that the jar holds now, has let go since the relay started (the last 300), or was in the
+  credential's value is replaced with `[bridge.NAME]` in every answer, as for any credential. Shorter values (a
+  language, a flag) are not, so as not to mangle answers.
+- At most 300 cookies per credential (past that, the least recently used goes) and 4 KB each (name and value).
+  Requests in parallel share the jar.
+- The hosts, paths, requests a minute, certificate authority and no-redirect rules above apply as for any credential.
+
+**Keeping the session.** With `_JAR_FILE`, the jar is kept across restarts: written whole after each change (mode
+0600, renamed into place). Put it on the state volume. At start the relay reads it, unless the credential's value has
+changed since it was written: then it starts again from the new value. So when the site signs you out, sign in again,
+export fresh cookies, replace the value and restart the relay. Without `_JAR_FILE`, every start begins from the value.
+
+**What it doesn't cover.**
+
+- Only byke's HTTP requests through your bridge use these cookies. byke's browser page reads (scrape, extract) run in
+  byke's own browsers, which never get them.
+- Each relay keeps its own jar. If a site rotates its session cookie on every answer, hold the credential on one relay
+  only: otherwise the relays' jars drift apart, and the site may sign one of them out.
+- A site may notice the session moving from your browser to the relay's address and end it. Then export fresh
+  cookies.
+- The cookies are your signed-in session: while the relay is connected, byke can do on the credential's hosts and
+  paths whatever you can do there signed in, within its limits. Keep the hosts and paths narrow.
+
 ## Settings
 
 | Variable | Flag | Default |
@@ -158,12 +229,14 @@ credentials' names, the status, the bytes, the duration and whether it was refus
 | `BYKE_BRIDGE_SECRETS` | | the credentials it holds, comma separated: none |
 | `BYKE_BRIDGE_SECRET_<NAME>` or `BYKE_BRIDGE_SECRET_<NAME>_FILE` | | a credential's value, or a file holding it |
 | `BYKE_BRIDGE_SECRET_<NAME>_HOSTS` | | required: the only places it is sent to, comma separated: `host:port` (https only) or `http://host:port` |
-| `BYKE_BRIDGE_SECRET_<NAME>_HEADERS` | | `Authorization,X-API-Key,api-key`: the only headers it is filled into |
+| `BYKE_BRIDGE_SECRET_<NAME>_TYPE` | | `token`: filled in as it is; `cookies`: a cookie jar (since v0.4.0) |
+| `BYKE_BRIDGE_SECRET_<NAME>_HEADERS` | | `Authorization,X-API-Key,api-key` (cookies: `Cookie`, the only one allowed): the only headers it is filled into |
 | `BYKE_BRIDGE_SECRET_<NAME>_CA_FILE` | | the system's authorities: the authority (PEM) its hosts' certificates chain to |
 | `BYKE_BRIDGE_SECRET_<NAME>_PATHS` | | any path: `METHOD /path`, comma separated |
 | `BYKE_BRIDGE_SECRET_<NAME>_RPM` | | 120 requests a minute |
 | `BYKE_BRIDGE_SECRET_<NAME>_MODELS` | | any model |
 | `BYKE_BRIDGE_SECRET_<NAME>_TOKENS_PER_DAY` | | no cap |
+| `BYKE_BRIDGE_SECRET_<NAME>_JAR_FILE` | | none (in memory only): where a cookies credential's jar is kept across restarts |
 | `HTTPS_PROXY`, `NO_PROXY` | | your outbound proxy, if any |
 
 ## Build it yourself
