@@ -13,10 +13,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/publicsuffix"
@@ -370,8 +372,17 @@ type cookieJar struct {
 	version uint64
 	// retired are the values it let go since the relay started (replaced, deleted, dropped), the last maxCookies.
 	retired []string
-	// values are those to scrub: every value it holds now, let go since the start, or its credential's value held.
-	values []string
+	// values are those to scrub: every value it holds now, let go since the start, or its credential's value held;
+	// valuesVersion counts their changes (set under mu, read without it).
+	values        []string
+	valuesVersion atomic.Uint64
+
+	// scrubbed scrubs answers of its values as they were at its version; a rebuild, off the call path, follows a
+	// change. formCache keeps each value's forms while it is one (under rebuildMu).
+	scrubbed   atomic.Pointer[scrubber]
+	rebuilding atomic.Bool
+	rebuildMu  sync.Mutex
+	formCache  map[string][]string
 
 	saveMu sync.Mutex
 	saved  uint64
@@ -597,7 +608,7 @@ func (j *cookieJar) update(u *url.URL, lines []string, now time.Time) (changed, 
 	host, secure := requestHost(u), strings.EqualFold(u.Scheme, "https")
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	before := strings.Join(j.values, "\x00")
+	before := j.valuesVersion.Load()
 	for _, line := range lines {
 		c, why := j.fromSetCookie(line, u, host, secure, now)
 		if why != "" {
@@ -635,7 +646,7 @@ func (j *cookieJar) update(u *url.URL, lines []string, now time.Time) (changed, 
 		j.version++
 		j.refreshValues()
 	}
-	return changed, before != strings.Join(j.values, "\x00"), notes
+	return changed, before != j.valuesVersion.Load(), notes
 }
 
 // fromSetCookie reads one Set-Cookie value from u into a cookie, or says why the jar refuses it.
@@ -777,9 +788,11 @@ func lastUse(c *cookie) time.Time {
 // refreshValues sets the values to scrub: every value the jar holds, let go since the start, or its seed held, long
 // enough to scrub (a short value, such as a flag or a language, would mangle answers). The jar's lock is held.
 func (j *cookieJar) refreshValues() {
+	seen := map[string]bool{}
 	var values []string
 	add := func(v string) {
-		if v = unquote(v); len(v) >= minSecretLength && !contains(values, v) {
+		if v = unquote(v); len(v) >= minSecretLength && !seen[v] {
+			seen[v] = true
 			values = append(values, v)
 		}
 	}
@@ -793,14 +806,91 @@ func (j *cookieJar) refreshValues() {
 		add(v)
 	}
 	sort.Strings(values)
-	j.values = values
+	if !slices.Equal(values, j.values) {
+		j.values = values
+		j.valuesVersion.Add(1)
+	}
 }
 
-// scrubValues are the values to scrub from answers (each in every form scrubForms names).
-func (j *cookieJar) scrubValues() []string {
+// scrubValues are the values to scrub from answers (each in every form scrubForms names), and their version.
+func (j *cookieJar) scrubValues() ([]string, uint64) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.values
+	return j.values, j.valuesVersion.Load()
+}
+
+// rebuild builds the jar's scrubber for its values as they are now, each value's forms made once while it is one.
+func (j *cookieJar) rebuild() {
+	j.rebuildMu.Lock()
+	defer j.rebuildMu.Unlock()
+	values, version := j.scrubValues()
+	if s := j.scrubbed.Load(); s != nil && s.version >= version {
+		return
+	}
+	cache := make(map[string][]string, len(values))
+	covered := make(map[string]bool, len(values))
+	var forms []scrubForm
+	for _, v := range values {
+		fs, ok := j.formCache[v]
+		if !ok {
+			fs = scrubForms(v)
+		}
+		cache[v], covered[v] = fs, true
+		for _, f := range fs {
+			forms = append(forms, scrubForm{f, j.name})
+		}
+	}
+	j.formCache = cache
+	s := newScrubber(forms)
+	s.covered, s.version = covered, version
+	j.scrubbed.Store(s)
+}
+
+// rebuildLater rebuilds the jar's scrubber in the background, never on a call's path; changes while it runs are
+// folded into one more rebuild.
+func (j *cookieJar) rebuildLater() {
+	if j.rebuilding.CompareAndSwap(false, true) {
+		go j.rebuildLoop()
+	}
+}
+
+func (j *cookieJar) rebuildLoop() {
+	for {
+		j.rebuild()
+		j.rebuilding.Store(false)
+		if j.scrubbed.Load().version >= j.valuesVersion.Load() || !j.rebuilding.CompareAndSwap(false, true) {
+			return
+		}
+	}
+}
+
+// scrub scrubs b of the jar's values: by its scrubber, and, while a rebuild is on its way, the values that scrubber
+// doesn't cover yet by their forms, made now.
+func (j *cookieJar) scrub(b []byte) []byte {
+	s := j.scrubbed.Load()
+	if s == nil {
+		return b
+	}
+	b = s.apply(b)
+	if j.valuesVersion.Load() == s.version {
+		return b
+	}
+	values, _ := j.scrubValues()
+	var late []scrubForm
+	for _, v := range values {
+		if !s.covered[v] {
+			for _, f := range scrubForms(v) {
+				late = append(late, scrubForm{f, j.name})
+			}
+		}
+	}
+	return scrubWith(b, late)
+}
+
+// scrubs says whether the jar's scrubber scrubs v now.
+func (j *cookieJar) scrubs(v string) bool {
+	s := j.scrubbed.Load()
+	return s != nil && s.covered[v]
 }
 
 // save writes the jar to its jar file, if it has one and changed since: whole, to a file of mode 0600 renamed into

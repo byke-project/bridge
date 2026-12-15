@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -309,8 +310,8 @@ func TestSetCookieUpdatesTheJar(t *testing.T) {
 		"sid=; Path=/elsewhere; Max-Age=0"); !changed || forms {
 		t.Fatal("deletions change the jar; the values they let go are still scrubbed")
 	}
-	if !contains(j.scrubValues(), "fake-wide-0123456789") || !contains(j.scrubValues(), fakeSid) || !contains(j.scrubValues(), fakeRotated) {
-		t.Fatalf("scrubbed: the seed's value, the values held, and those let go: %q", j.scrubValues())
+	if vals, _ := j.scrubValues(); !contains(vals, "fake-wide-0123456789") || !contains(vals, fakeSid) || !contains(vals, fakeRotated) {
+		t.Fatalf("scrubbed: the seed's value, the values held, and those let go: %q", vals)
 	}
 	if got := hdr(j, mustURL(t, "https://app.example.com/account/x"), at); strings.Contains(got, "pref=") || strings.Contains(got, "wide=") ||
 		!strings.Contains(got, "sid="+fakeRotated) {
@@ -604,7 +605,7 @@ func TestScrubbingFollowsTheJar(t *testing.T) {
 	}
 	r2, _ := cookieRelay(t, "", []string{here}, Secret{Name: "SITE", Type: "cookies", Value: strings.Join(many, "; "),
 		Hosts: []string{"http://" + here}}, Secret{Name: "LLM", Value: fakeLLM, Hosts: []string{"api.llm.example:443"}})
-	if s := r2.scrubber.Load(); s.replacer == nil || len(s.forms) <= replacerFrom {
+	if s := r2.secrets["SITE"].jar.scrubbed.Load(); s.replacer == nil || len(s.forms) <= replacerFrom {
 		t.Fatalf("forms: %d", len(s.forms))
 	}
 	_, a, body := do(t, r2, o, protocol.HTTPCall{Method: "GET", URL: srv.URL + "/?show=" +
@@ -646,7 +647,6 @@ func TestCallsInParallelShareTheJar(t *testing.T) {
 	for e := range errs {
 		t.Error(e)
 	}
-	r.rebuildScrub()
 	var f jarFile
 	b, _ := os.ReadFile(jarPath)
 	if err := json.Unmarshal(b, &f); err != nil {
@@ -813,5 +813,44 @@ func TestTheJarFileMustBeTheRelaysOwn(t *testing.T) {
 	}
 	if logs, _ := open(); strings.Contains(logs.String(), "open to others") {
 		t.Fatalf("a 0600 jar file is not reported: %s", logs.String())
+	}
+}
+
+// A jar's scrubber is rebuilt off the call path: until the rebuild lands, every answer (a call's that neither sent nor
+// set the value included) is scrubbed of the values it doesn't cover yet; then it covers them.
+func TestAJarsScrubberIsRebuiltOffTheCallPath(t *testing.T) {
+	r, _ := cookieRelay(t, "", nil, Secret{Name: "SITE", Type: "cookies", Value: "sid=" + fakeSid, Hosts: []string{"app.example.com:443"}},
+		Secret{Name: "LLM", Value: fakeLLM, Hosts: []string{"api.llm.example:443"}})
+	j := r.secrets["SITE"].jar
+	before := j.scrubbed.Load()
+
+	// A rebuild "on its way" (held): the change publishes nothing new, and the call path doesn't build one.
+	j.rebuilding.Store(true)
+	r.keepCookies(r.secrets["SITE"], mustURL(t, "https://app.example.com/"), []string{"sid=" + fakeRotated + "; Path=/"}, "c1")
+	if j.scrubbed.Load() != before || j.scrubs(fakeRotated) {
+		t.Fatal("the call path rebuilt the scrubber")
+	}
+	stored := "stored: " + fakeRotated + " " + base64.StdEncoding.EncodeToString([]byte(fakeRotated)) + " " + fakeSid + " " + fakeLLM
+	want := "stored: [bridge.SITE] [bridge.SITE] [bridge.SITE] [bridge.LLM]"
+	if got := string(r.scrub([]byte(stored))); got != want {
+		t.Fatalf("before the rebuild lands: %s", got)
+	}
+
+	// The rebuild lands: the new value is covered by the scrubber itself.
+	j.rebuilding.Store(false)
+	j.rebuildLater()
+	deadline := time.Now().Add(5 * time.Second)
+	for !j.scrubs(fakeRotated) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if s := j.scrubbed.Load(); !j.scrubs(fakeRotated) || s.version != j.valuesVersion.Load() {
+		t.Fatal("the rebuild did not land")
+	}
+	if got := string(r.scrub([]byte(stored))); got != want {
+		t.Fatalf("after the rebuild: %s", got)
+	}
+	// Each jar scrubs only its own: a token credential's scrubber is not rebuilt with it.
+	if r.tokens.covered != nil || len(r.tokens.forms) == 0 {
+		t.Fatalf("the tokens' scrubber: %+v", r.tokens)
 	}
 }

@@ -82,13 +82,10 @@ type Relay struct {
 	// The credentials it holds, their tokens today, and the transports its http calls use (http.go).
 	secrets     map[string]*heldSecret
 	secretInfos []protocol.SecretInfo
-	tokenForms  []scrubForm   // every form of every token credential
-	jars        []*heldSecret // the cookies credentials, by name (their forms change as their jars do)
-	scrubMu     sync.Mutex
-	scrubber    atomic.Pointer[scrubber]
-	formCache   map[string][]string // each jar value's scrub forms (under scrubMu)
-	bound       []boundHost         // where credentials are sent
-	boundSet    map[string]bool     // the same, host:port
+	tokens      *scrubber       // every form of every token credential
+	jars        []*heldSecret   // the cookies credentials, by name (each jar scrubs its own values)
+	bound       []boundHost     // where credentials are sent
+	boundSet    map[string]bool // the same, host:port
 	usage       *usageBook
 	now         func() time.Time
 	maxAnswer   int64
@@ -128,9 +125,10 @@ func New(cfg Config) (*Relay, error) {
 	}
 	r := &Relay{cfg: cfg, allow: rules, key: key, secrets: held, secretInfos: infos, usage: usage, now: time.Now,
 		maxAnswer: protocol.MaxHTTPAnswerBody, transports: map[string]*http.Transport{}, boundSet: map[string]bool{}}
+	var tokenForms []scrubForm
 	for _, h := range held {
 		for _, f := range h.scrub {
-			r.tokenForms = append(r.tokenForms, scrubForm{f, h.Name})
+			tokenForms = append(tokenForms, scrubForm{f, h.Name})
 		}
 		if h.jar != nil {
 			r.jars = append(r.jars, h)
@@ -146,6 +144,7 @@ func New(cfg Config) (*Relay, error) {
 		}
 	}
 	sort.Slice(r.jars, func(i, j int) bool { return r.jars[i].Name < r.jars[j].Name })
+	r.tokens = newScrubber(tokenForms)
 	if b, err := os.ReadFile(filepath.Join(cfg.StateDir, "certificate.json")); err == nil {
 		var c protocol.Certificate
 		if json.Unmarshal(b, &c) == nil && string(c.PublicKey) == string(key.Public().(ed25519.PublicKey)) {
@@ -166,8 +165,8 @@ func New(cfg Config) (*Relay, error) {
 		}
 		cfg.Log.Info("cookies held", "name", h.Name, "cookies", h.jar.size(), "from", from, "for_other_hosts", h.jar.leftOut,
 			"jar_file", h.JarFile)
+		h.jar.rebuild()
 	}
-	r.rebuildScrub()
 	return r, nil
 }
 

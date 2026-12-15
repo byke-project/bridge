@@ -275,3 +275,54 @@ func base64Forms(v string) []string {
 	}
 	return out
 }
+
+// ── Scrubbing ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+type scrubForm struct{ form, name string }
+
+// scrubber scrubs answers of a set of forms: each in turn, longest first, or (past replacerFrom forms) in one pass
+// that tries the longest first.
+type scrubber struct {
+	forms    []scrubForm
+	replacer *strings.Replacer
+	// A jar's: the values whose forms these are, and the version of the jar's values they were.
+	covered map[string]bool
+	version uint64
+}
+
+// replacerFrom is how many forms make one pass cheaper than a pass a form.
+const replacerFrom = 32
+
+func newScrubber(forms []scrubForm) *scrubber {
+	sort.SliceStable(forms, func(i, j int) bool { return len(forms[i].form) > len(forms[j].form) })
+	s := &scrubber{forms: forms}
+	if len(forms) > replacerFrom {
+		pairs := make([]string, 0, 2*len(forms))
+		for _, f := range forms {
+			pairs = append(pairs, f.form, "[bridge."+f.name+"]")
+		}
+		s.replacer = strings.NewReplacer(pairs...)
+	}
+	return s
+}
+
+func (s *scrubber) apply(b []byte) []byte {
+	if s.replacer != nil {
+		return []byte(s.replacer.Replace(string(b)))
+	}
+	return scrubWith(b, s.forms)
+}
+
+// scrubWith scrubs b of forms, each in turn, longest first.
+func scrubWith(b []byte, forms []scrubForm) []byte {
+	if len(forms) == 0 {
+		return b
+	}
+	sort.SliceStable(forms, func(i, j int) bool { return len(forms[i].form) > len(forms[j].form) })
+	for _, f := range forms {
+		if bytes.Contains(b, []byte(f.form)) {
+			b = bytes.ReplaceAll(b, []byte(f.form), []byte("[bridge."+f.name+"]"))
+		}
+	}
+	return b
+}

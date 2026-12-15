@@ -478,7 +478,7 @@ func (r *Relay) keepCookies(h *heldSecret, u *url.URL, lines []string, call stri
 	}
 	if changed {
 		if values {
-			r.rebuildScrub()
+			h.jar.rebuildLater() // off the call path: until it lands, the jar scrubs its new values by their forms
 		}
 		if err := h.jar.save(); err != nil {
 			r.cfg.Log.Warn("a cookies credential's jar file was not written", "credential", h.Name, "error", err.Error())
@@ -491,13 +491,12 @@ func (r *Relay) keepCookies(h *heldSecret, u *url.URL, lines []string, call stri
 	return set
 }
 
-// uncovered are the scrub forms of those of a call's cookie values (form: the value) the scrubber doesn't cover now:
-// none, unless a call in parallel changed the jar meanwhile.
+// uncovered are the scrub forms of those of a call's cookie values (form: the value) their jar's scrubber doesn't
+// cover now: none, unless a call in parallel changed the jar meanwhile.
 func (r *Relay) uncovered(values []scrubForm) []scrubForm {
-	s := r.scrubber.Load()
 	var out []scrubForm
 	for _, v := range values {
-		if s != nil && s.covered[v.form] {
+		if h := r.secrets[v.name]; h != nil && h.jar != nil && h.jar.scrubs(v.form) {
 			continue
 		}
 		for _, f := range scrubForms(v.form) {
@@ -507,85 +506,14 @@ func (r *Relay) uncovered(values []scrubForm) []scrubForm {
 	return out
 }
 
-// scrubWith scrubs b of forms too (those of the cookie values a call sent and its answer set), longest first.
-func scrubWith(b []byte, forms []scrubForm) []byte {
-	if len(forms) == 0 {
-		return b
-	}
-	sort.SliceStable(forms, func(i, j int) bool { return len(forms[i].form) > len(forms[j].form) })
-	for _, f := range forms {
-		if bytes.Contains(b, []byte(f.form)) {
-			b = bytes.ReplaceAll(b, []byte(f.form), []byte("[bridge."+f.name+"]"))
-		}
-	}
-	return b
-}
-
-// scrub replaces every credential the relay holds, in every form it may take, with [bridge.NAME]: each form in turn,
-// longest first, or (past replacerFrom forms) in one pass that tries the longest first.
+// scrub replaces every credential the relay holds, in every form it may take, with [bridge.NAME]: the token
+// credentials' forms, then each jar's values'.
 func (r *Relay) scrub(b []byte) []byte {
-	s := r.scrubber.Load()
-	if s == nil {
-		return b
-	}
-	if s.replacer != nil {
-		return []byte(s.replacer.Replace(string(b)))
-	}
-	for _, f := range s.forms {
-		if bytes.Contains(b, []byte(f.form)) {
-			b = bytes.ReplaceAll(b, []byte(f.form), []byte("[bridge."+f.name+"]"))
-		}
+	b = r.tokens.apply(b)
+	for _, h := range r.jars {
+		b = h.jar.scrub(b)
 	}
 	return b
-}
-
-type scrubForm struct{ form, name string }
-
-// scrubber is how answers are scrubbed now: every token credential's forms and every jar's values' as they are.
-type scrubber struct {
-	forms    []scrubForm // longest first
-	replacer *strings.Replacer
-	// covered are the jars' values it scrubs (in every form).
-	covered map[string]bool
-}
-
-// replacerFrom is how many forms make one pass cheaper than a pass a form.
-const replacerFrom = 32
-
-// rebuildScrub sets the scrubber anew: at the start, and when a jar's values change. Each value's forms are kept
-// while it is a value to scrub, so a jar's change costs only its new values' forms and the new scrubber.
-func (r *Relay) rebuildScrub() {
-	r.scrubMu.Lock()
-	defer r.scrubMu.Unlock()
-	forms := append([]scrubForm(nil), r.tokenForms...)
-	covered := map[string]bool{}
-	cache := map[string][]string{}
-	for _, h := range r.jars {
-		for _, v := range h.jar.scrubValues() {
-			covered[v] = true
-			fs, ok := cache[v]
-			if !ok {
-				if fs, ok = r.formCache[v]; !ok {
-					fs = scrubForms(v)
-				}
-				cache[v] = fs
-			}
-			for _, f := range fs {
-				forms = append(forms, scrubForm{f, h.Name})
-			}
-		}
-	}
-	r.formCache = cache
-	sort.SliceStable(forms, func(i, j int) bool { return len(forms[i].form) > len(forms[j].form) })
-	s := &scrubber{forms: forms, covered: covered}
-	if len(forms) > replacerFrom {
-		pairs := make([]string, 0, 2*len(forms))
-		for _, f := range forms {
-			pairs = append(pairs, f.form, "[bridge."+f.name+"]")
-		}
-		s.replacer = strings.NewReplacer(pairs...)
-	}
-	r.scrubber.Store(s)
 }
 
 // boundTo says whether host:port is where a credential is sent: by its name, or by an address its name resolves to.
