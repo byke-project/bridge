@@ -297,7 +297,7 @@ func compileSecrets(list []Secret) (map[string]*heldSecret, []protocol.SecretInf
 				}
 			}
 			sort.Strings(names)
-			jar, err := newCookieJar(s.Name, env, s.Value, s.JarFile, names, now)
+			jar, err := newCookieJar(s.Name, env, s.Value, s.JarFile, names, len(h.Hosts), now)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -317,29 +317,6 @@ func compileSecrets(list []Secret) (map[string]*heldSecret, []protocol.SecretInf
 		infos = append(infos, h.info())
 	}
 	return held, infos, nil
-}
-
-// scrubForms are the forms an answer may carry a value in: as it is, its token when it is "<Scheme> <token>", and
-// each of those escaped as JSON and URLs escape them. Longest first.
-func scrubForms(value string) []string {
-	bases := []string{value}
-	if scheme, token, ok := strings.Cut(value, " "); ok && isToken(scheme) && len(token) >= minSecretLength && !strings.Contains(token, " ") {
-		bases = append(bases, token)
-	}
-	seen := map[string]bool{}
-	var out []string
-	for _, b := range bases {
-		j, _ := json.Marshal(b)
-		js := string(j[1 : len(j)-1])
-		for _, f := range []string{b, js, strings.ReplaceAll(js, "/", `\/`), url.QueryEscape(b), url.PathEscape(b)} {
-			if !seen[f] {
-				seen[f] = true
-				out = append(out, f)
-			}
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool { return len(out[i]) > len(out[j]) })
-	return out
 }
 
 // parseBinding reads a credential's host: host:port (https only) or http://host:port (https:// may be written too).

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // A cookies credential (since v0.4.0, BYKE_BRIDGE_SECRET_<NAME>_TYPE=cookies) is a cookie jar: {{bridge.NAME}} in a
@@ -75,6 +78,16 @@ func domainMatch(host, domain string) bool {
 	return host == domain || net.ParseIP(host) == nil && strings.HasSuffix(host, "."+domain)
 }
 
+// publicSuffix: a domain under which anyone may have a name (com, co.uk, myshopify.com: the Public Suffix List's,
+// private ones included), never a cookie's domain but as its own host's. An address is none.
+func publicSuffix(domain string) bool {
+	if net.ParseIP(domain) != nil {
+		return false
+	}
+	ps, _ := publicsuffix.PublicSuffix(domain)
+	return ps == domain
+}
+
 // pathMatch is RFC 6265's: the request's path is the cookie's, or under it.
 func pathMatch(reqPath, cookiePath string) bool {
 	if reqPath == cookiePath {
@@ -131,33 +144,38 @@ type exportedCookie struct {
 
 // readCookies reads a cookies credential's value: a browser extension's JSON array, a Playwright storageState
 // ({"cookies": […]}), a Netscape cookies.txt (#HttpOnly_ lines included), or name=value; … (optionally after
-// "Cookie:"), which is host-only cookies on each of hosts. Its errors never quote the value.
-func readCookies(value string, hosts []string) ([]cookie, error) {
+// "Cookie:"), host-only cookies on each of hosts (bare: the last, which says nothing of where its cookies belong).
+// Its errors never quote the value.
+func readCookies(value string, hosts []string) (list []cookie, bare bool, err error) {
 	v := strings.TrimSpace(value)
 	switch {
 	case v == "":
-		return nil, errors.New("it is empty")
+		return nil, false, errors.New("it is empty")
 	case v[0] == '[':
 		var list []exportedCookie
 		if err := json.Unmarshal([]byte(v), &list); err != nil {
-			return nil, jsonProblem("a JSON array of cookies", err)
+			return nil, false, jsonProblem("a JSON array of cookies", err)
 		}
-		return fromExported(list)
+		cs, err := fromExported(list)
+		return cs, false, err
 	case v[0] == '{':
 		var state struct {
 			Cookies *[]exportedCookie `json:"cookies"`
 		}
 		if err := json.Unmarshal([]byte(v), &state); err != nil {
-			return nil, jsonProblem("a storageState", err)
+			return nil, false, jsonProblem("a storageState", err)
 		}
 		if state.Cookies == nil {
-			return nil, errors.New(`it is a JSON object without "cookies" (a Playwright storageState has them)`)
+			return nil, false, errors.New(`it is a JSON object without "cookies" (a Playwright storageState has them)`)
 		}
-		return fromExported(*state.Cookies)
+		cs, err := fromExported(*state.Cookies)
+		return cs, false, err
 	case v[0] == '#' || strings.Contains(v, "\t"):
-		return fromNetscape(v)
+		cs, err := fromNetscape(v)
+		return cs, false, err
 	default:
-		return fromHeader(v, hosts)
+		cs, err := fromHeader(v, hosts)
+		return cs, true, err
 	}
 }
 
@@ -324,6 +342,10 @@ func cookieProblem(c *cookie) string {
 	if c.Domain == "" || strings.ContainsAny(c.Domain, " \t/;,?#@") {
 		return fmt.Sprintf("the cookie %s's domain is not a host's name", c.Name)
 	}
+	if !c.HostOnly && publicSuffix(c.Domain) {
+		return fmt.Sprintf("the cookie %s's domain (%s) is a public suffix: a cookie for every site under it is refused",
+			c.Name, c.Domain)
+	}
 	return ""
 }
 
@@ -348,20 +370,27 @@ type cookieJar struct {
 	version uint64
 	// retired are the values it let go since the relay started (replaced, deleted, dropped), the last maxCookies.
 	retired []string
-	// forms are the scrub forms of every value it holds now, let go since the start, or its credential's value held.
-	forms []string
+	// values are those to scrub: every value it holds now, let go since the start, or its credential's value held.
+	values []string
 
 	saveMu sync.Mutex
 	saved  uint64
 }
 
-// newCookieJar reads value into a jar for hosts (none held yet: open fills it). Its errors never quote the value.
-func newCookieJar(name, env, value, file string, hosts []string, now time.Time) (*cookieJar, error) {
+// newCookieJar reads value into a jar for hosts, the host names of its credential's entries _HOSTS entries (none
+// held yet: open fills it). Its errors never quote the value.
+func newCookieJar(name, env, value, file string, hosts []string, entries int, now time.Time) (*cookieJar, error) {
 	j := &cookieJar{name: name, env: env, hosts: hosts, file: file, seedPrint: fingerprint(value)}
-	read, err := readCookies(value, hosts)
+	read, bare, err := readCookies(value, hosts)
 	if err != nil {
 		return nil, fmt.Errorf("credential %s: its value is not cookies the relay can read (a browser extension's JSON "+
 			"export, a Playwright storageState, a cookies.txt, or name=value; …): %v", name, err)
+	}
+	if bare && entries != 1 {
+		// One site's cookies would go to every host it names.
+		return nil, fmt.Errorf("credential %s: a value of name=value pairs is cookies of one host, and %s_HOSTS names %d: "+
+			"name one host, or give the cookies with their domains (a browser extension's JSON export, a Playwright "+
+			"storageState or a cookies.txt)", name, env, entries)
 	}
 	j.seed, j.leftOut, err = j.admit(read, now)
 	if err != nil {
@@ -384,12 +413,13 @@ func (j *cookieJar) admit(list []cookie, now time.Time) ([]cookie, int, error) {
 		if c.Path == "" || c.Path[0] != '/' {
 			c.Path = "/"
 		}
-		if p := cookieProblem(&c); p != "" {
-			return nil, 0, errors.New(p)
-		}
+		// Another site's cookie is left out whatever it is; one for these hosts must be one the relay can hold.
 		if !j.covers(&c) {
 			leftOut++
 			continue
+		}
+		if p := cookieProblem(&c); p != "" {
+			return nil, 0, errors.New(p)
 		}
 		if c.expired(now) {
 			continue
@@ -422,19 +452,66 @@ type jarFile struct {
 }
 
 // open fills the jar: from its jar file when it was seeded from the value the credential holds now, else from that
-// value (written to the jar file, if any). It says which.
-func (j *cookieJar) open(now time.Time) (string, error) {
+// value (written to the jar file, if any). It says which, and what it did to the jar file's mode, if anything.
+func (j *cookieJar) open(now time.Time) (from, fixed string, err error) {
 	if j.file == "" {
 		j.set(j.seed)
-		return "value", nil
+		return "value", "", nil
 	}
-	b, err := os.ReadFile(j.file)
+	b, fixed, err := j.readFile()
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return "value", j.reseed()
+		return "value", "", j.reseed()
 	case err != nil:
-		return "", fmt.Errorf("credential %s: its jar file (%s_JAR_FILE) could not be read: %v", j.name, j.env, err)
+		return "", "", err
 	}
+	from, err = j.load(b, now)
+	return from, fixed, err
+}
+
+// readFile reads the jar file: a regular file, never a symbolic link (nor one swapped in while it is opened), made
+// 0600 when others than its owner could read or write it.
+func (j *cookieJar) readFile() ([]byte, string, error) {
+	where := fmt.Sprintf("credential %s: its jar file (%s_JAR_FILE)", j.name, j.env)
+	before, err := os.Lstat(j.file)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "", err
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("%s could not be read: %v", where, err)
+	}
+	if before.Mode()&os.ModeSymlink != 0 {
+		return nil, "", fmt.Errorf("%s is a symbolic link: name the file itself", where)
+	}
+	if !before.Mode().IsRegular() {
+		return nil, "", fmt.Errorf("%s is not a regular file", where)
+	}
+	f, err := os.Open(j.file)
+	if err != nil {
+		return nil, "", fmt.Errorf("%s could not be read: %v", where, err)
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(before, opened) {
+		return nil, "", fmt.Errorf("%s changed while it was opened", where)
+	}
+	fixed := ""
+	if perm := opened.Mode().Perm(); perm&0o077 != 0 {
+		if err := f.Chmod(0o600); err != nil {
+			return nil, "", fmt.Errorf("%s could be read by others than its owner (mode %04o), and could not be made 0600: %v",
+				where, perm, err)
+		}
+		fixed = fmt.Sprintf("its mode was %04o (others than its owner could read it): made 0600", perm)
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return nil, "", fmt.Errorf("%s could not be read: %v", where, err)
+	}
+	return b, fixed, nil
+}
+
+// load fills the jar from its jar file's bytes, or from its value when that changed since the file was written.
+func (j *cookieJar) load(b []byte, now time.Time) (string, error) {
 	var f jarFile
 	if err := json.Unmarshal(b, &f); err != nil || f.Seed == "" {
 		return "", fmt.Errorf("credential %s: its jar file %s is not a cookie jar the relay wrote: remove it to start again "+
@@ -469,7 +546,7 @@ func (j *cookieJar) set(list []cookie) {
 		j.cookies = append(j.cookies, &c)
 	}
 	j.version++
-	j.refreshForms()
+	j.refreshValues()
 }
 
 // size is how many cookies it holds.
@@ -512,15 +589,15 @@ func (j *cookieJar) header(u *url.URL, now time.Time) (header string, sent []str
 type cookieNote struct{ cookie, why string }
 
 // update keeps what an answer from u set (its Set-Cookie values), as RFC 6265 §5.3 says, refusing a cookie whose
-// domain is not u's host or a domain above it. changed: the jar is not as it was; forms: its values changed too.
-func (j *cookieJar) update(u *url.URL, lines []string, now time.Time) (changed, forms bool, notes []cookieNote) {
+// domain is not u's host or a domain above it. changed: the jar is not as it was; values: the values to scrub changed.
+func (j *cookieJar) update(u *url.URL, lines []string, now time.Time) (changed, values bool, notes []cookieNote) {
 	if len(lines) == 0 {
 		return false, false, nil
 	}
 	host, secure := requestHost(u), strings.EqualFold(u.Scheme, "https")
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	before := strings.Join(j.forms, "\x00")
+	before := strings.Join(j.values, "\x00")
 	for _, line := range lines {
 		c, why := j.fromSetCookie(line, u, host, secure, now)
 		if why != "" {
@@ -556,9 +633,9 @@ func (j *cookieJar) update(u *url.URL, lines []string, now time.Time) (changed, 
 	}
 	if changed {
 		j.version++
-		j.refreshForms()
+		j.refreshValues()
 	}
-	return changed, before != strings.Join(j.forms, "\x00"), notes
+	return changed, before != strings.Join(j.values, "\x00"), notes
 }
 
 // fromSetCookie reads one Set-Cookie value from u into a cookie, or says why the jar refuses it.
@@ -586,12 +663,15 @@ func (j *cookieJar) fromSetCookie(line string, u *url.URL, host string, secure b
 	}
 	domain := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(hc.Domain), "."), "."))
 	switch {
-	case domain == "" || domain == host && !strings.Contains(domain, "."):
+	case domain == "":
 		c.Domain, c.HostOnly = host, true
 	case !domainMatch(host, domain):
 		return c, fmt.Sprintf("its Domain (%s) is neither %s nor a domain above it", domain, host)
-	case !strings.Contains(domain, "."):
-		return c, fmt.Sprintf("its Domain (%s) is a top-level domain", domain)
+	case domain == host && (publicSuffix(domain) || net.ParseIP(domain) != nil):
+		// RFC 6265 §5.3: a public suffix that is the host itself is a host-only cookie's.
+		c.Domain, c.HostOnly = host, true
+	case publicSuffix(domain):
+		return c, fmt.Sprintf("its Domain (%s) is a public suffix: a cookie for every site under it is refused", domain)
 	default:
 		c.Domain = domain
 	}
@@ -694,13 +774,13 @@ func lastUse(c *cookie) time.Time {
 	return c.Used
 }
 
-// refreshForms sets the scrub forms of every value the jar holds and its seed held, long enough to scrub (a short
-// value, such as a flag or a language, would mangle answers). The jar's lock is held.
-func (j *cookieJar) refreshForms() {
-	values := map[string]bool{}
+// refreshValues sets the values to scrub: every value the jar holds, let go since the start, or its seed held, long
+// enough to scrub (a short value, such as a flag or a language, would mangle answers). The jar's lock is held.
+func (j *cookieJar) refreshValues() {
+	var values []string
 	add := func(v string) {
-		if v = unquote(v); len(v) >= minSecretLength {
-			values[v] = true
+		if v = unquote(v); len(v) >= minSecretLength && !contains(values, v) {
+			values = append(values, v)
 		}
 	}
 	for i := range j.seed {
@@ -712,29 +792,15 @@ func (j *cookieJar) refreshForms() {
 	for _, v := range j.retired {
 		add(v)
 	}
-	seen := map[string]bool{}
-	var forms []string
-	for v := range values {
-		for _, f := range scrubForms(v) {
-			if !seen[f] {
-				seen[f] = true
-				forms = append(forms, f)
-			}
-		}
-	}
-	sort.Slice(forms, func(a, b int) bool {
-		if len(forms[a]) != len(forms[b]) {
-			return len(forms[a]) > len(forms[b])
-		}
-		return forms[a] < forms[b]
-	})
-	j.forms = forms
+	sort.Strings(values)
+	j.values = values
 }
 
-func (j *cookieJar) scrubForms() []string {
+// scrubValues are the values to scrub from answers (each in every form scrubForms names).
+func (j *cookieJar) scrubValues() []string {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.forms
+	return j.values
 }
 
 // save writes the jar to its jar file, if it has one and changed since: whole, to a file of mode 0600 renamed into

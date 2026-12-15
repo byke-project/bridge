@@ -86,8 +86,9 @@ type Relay struct {
 	jars        []*heldSecret // the cookies credentials, by name (their forms change as their jars do)
 	scrubMu     sync.Mutex
 	scrubber    atomic.Pointer[scrubber]
-	bound       []boundHost     // where credentials are sent
-	boundSet    map[string]bool // the same, host:port
+	formCache   map[string][]string // each jar value's scrub forms (under scrubMu)
+	bound       []boundHost         // where credentials are sent
+	boundSet    map[string]bool     // the same, host:port
 	usage       *usageBook
 	now         func() time.Time
 	maxAnswer   int64
@@ -156,9 +157,12 @@ func New(cfg Config) (*Relay, error) {
 	}
 	// The cookies credentials' jars: their jar files, or their values when those changed (or there are none).
 	for _, h := range r.jars {
-		from, err := h.jar.open(r.now())
+		from, fixed, err := h.jar.open(r.now())
 		if err != nil {
 			return nil, err
+		}
+		if fixed != "" {
+			cfg.Log.Warn("a cookies credential's jar file was open to others", "name", h.Name, "jar_file", h.JarFile, "fixed", fixed)
 		}
 		cfg.Log.Info("cookies held", "name", h.Name, "cookies", h.jar.size(), "from", from, "for_other_hosts", h.jar.leftOut,
 			"jar_file", h.JarFile)

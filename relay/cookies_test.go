@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -37,11 +38,11 @@ func mustURL(t *testing.T, s string) *url.URL {
 
 func jarOf(t *testing.T, value string, hosts ...string) *cookieJar {
 	t.Helper()
-	j, err := newCookieJar("SITE", "BYKE_BRIDGE_SECRET_SITE", value, "", hosts, cookieClock)
+	j, err := newCookieJar("SITE", "BYKE_BRIDGE_SECRET_SITE", value, "", hosts, len(hosts), cookieClock)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := j.open(cookieClock); err != nil {
+	if _, _, err := j.open(cookieClock); err != nil {
 		t.Fatal(err)
 	}
 	return j
@@ -104,13 +105,11 @@ func TestCookiesFromEachExportFormat(t *testing.T) {
 			[]string{"app.example.com"},
 			"sid=fake-sid-0123456789 .example.com / secure 2030-01-01T00:00:00Z | token=fake-token-0123456789 app.example.com " +
 				"/account httponly | empty= app.example.com / | trimmed= app.example.com /", 0},
-		{"a Cookie header, on each host", "Cookie: sid=fake-sid-0123456789; lang=en ;",
-			[]string{"api.example.com", "app.example.com"},
-			"sid=fake-sid-0123456789 api.example.com / | sid=fake-sid-0123456789 app.example.com / | lang=en api.example.com / | " +
-				"lang=en app.example.com /", 0},
+		{"a Cookie header, on its one host", "Cookie: sid=fake-sid-0123456789; lang=en ;", []string{"app.example.com"},
+			"sid=fake-sid-0123456789 app.example.com / | lang=en app.example.com /", 0},
 		{"a bare name=value", "sid=fake-sid-0123456789", []string{"app.example.com"}, "sid=fake-sid-0123456789 app.example.com /", 0},
 	} {
-		j, err := newCookieJar("SITE", "BYKE_BRIDGE_SECRET_SITE", tc.value, "", tc.hosts, cookieClock)
+		j, err := newCookieJar("SITE", "BYKE_BRIDGE_SECRET_SITE", tc.value, "", tc.hosts, len(tc.hosts), cookieClock)
 		if err != nil {
 			t.Errorf("%s: %v", tc.name, err)
 			continue
@@ -259,7 +258,8 @@ func TestTheCookiesARequestCarries(t *testing.T) {
 
 // What an answer sets updates the jar as RFC 6265 says; a cookie for elsewhere, or one that breaks a rule, is refused.
 func TestSetCookieUpdatesTheJar(t *testing.T) {
-	j := jarOf(t, "sid="+fakeSid, "app.example.com", "api.example.com")
+	j := jarOf(t, "app.example.com\tFALSE\t/\tFALSE\t0\tsid\t"+fakeSid+"\napi.example.com\tFALSE\t/\tFALSE\t0\tsid\t"+fakeSid,
+		"app.example.com", "api.example.com")
 	login := mustURL(t, "https://app.example.com/account/login")
 	home := mustURL(t, "https://app.example.com/")
 	at := cookieClock.Add(time.Minute)
@@ -309,8 +309,8 @@ func TestSetCookieUpdatesTheJar(t *testing.T) {
 		"sid=; Path=/elsewhere; Max-Age=0"); !changed || forms {
 		t.Fatal("deletions change the jar; the values they let go are still scrubbed")
 	}
-	if !contains(j.scrubForms(), "fake-wide-0123456789") || !contains(j.scrubForms(), fakeSid) || !contains(j.scrubForms(), fakeRotated) {
-		t.Fatalf("scrubbed: the seed's value, the values held, and those let go: %q", j.scrubForms())
+	if !contains(j.scrubValues(), "fake-wide-0123456789") || !contains(j.scrubValues(), fakeSid) || !contains(j.scrubValues(), fakeRotated) {
+		t.Fatalf("scrubbed: the seed's value, the values held, and those let go: %q", j.scrubValues())
 	}
 	if got := hdr(j, mustURL(t, "https://app.example.com/account/x"), at); strings.Contains(got, "pref=") || strings.Contains(got, "wide=") ||
 		!strings.Contains(got, "sid="+fakeRotated) {
@@ -326,7 +326,7 @@ func TestSetCookieUpdatesTheJar(t *testing.T) {
 	}{
 		{login, "evil=fake-evil-0123456789; Domain=other.example", "its Domain (other.example) is neither app.example.com nor a domain above it"},
 		{login, "deep=fake-deep-0123456789; Domain=deep.app.example.com", "its Domain (deep.app.example.com) is neither app.example.com nor a domain above it"},
-		{login, "tld=fake-tld-0123456789; Domain=com", "its Domain (com) is a top-level domain"},
+		{login, "tld=fake-tld-0123456789; Domain=com", "its Domain (com) is a public suffix: a cookie for every site under it is refused"},
 		{mustURL(t, "http://app.example.com/"), "sec=fake-sec-0123456789; Secure", "it is Secure, and came over http://"},
 		{login, "big=" + strings.Repeat("x", 4096), "it is larger than 4 KB (its name and value)"},
 		{login, "__Host-x=1; Domain=example.com; Secure; Path=/", "a __Host- cookie must be Secure, come over https://, and have no Domain and the Path /"},
@@ -678,4 +678,140 @@ func TestTheRelayTellsBykeACredentialsType(t *testing.T) {
 func hdr(j *cookieJar, u *url.URL, at time.Time) string {
 	h, _ := j.header(u, at)
 	return h
+}
+
+// A bare name=value says nothing of where its cookies belong: it is one host's, so _HOSTS must name exactly one.
+func TestABareCookieValueIsOneHosts(t *testing.T) {
+	env := func(value, hosts string) map[string]string {
+		return map[string]string{"BYKE_BRIDGE_SECRETS": "SITE", "BYKE_BRIDGE_SECRET_SITE": value,
+			"BYKE_BRIDGE_SECRET_SITE_TYPE": "cookies", "BYKE_BRIDGE_SECRET_SITE_HOSTS": hosts}
+	}
+	const want = "credential SITE: a value of name=value pairs is cookies of one host, and BYKE_BRIDGE_SECRET_SITE_HOSTS " +
+		"names 2: name one host, or give the cookies with their domains (a browser extension's JSON export, a Playwright " +
+		"storageState or a cookies.txt)"
+	for _, tc := range []struct{ value, hosts string }{
+		{"sid=fake-secret-value-0123", "app.example.com:443,api.example.com:443"},
+		{"Cookie: sid=fake-secret-value-0123; lang=en", "app.example.com:443,http://app.example.com:8080"},
+	} {
+		if _, err := SecretsFromEnv(envOf(env(tc.value, tc.hosts)), noFiles); err == nil || err.Error() != want {
+			t.Errorf("%s: %v", tc.hosts, err)
+		}
+	}
+	if _, err := SecretsFromEnv(envOf(env("sid=fake-secret-value-0123", "app.example.com:443")), noFiles); err != nil {
+		t.Fatalf("one host: %v", err)
+	}
+	// With their domains, cookies may be for several hosts.
+	if _, err := SecretsFromEnv(envOf(env(`[{"name":"sid","value":"fake-secret-value-0123","domain":".example.com"}]`,
+		"app.example.com:443,api.example.com:443")), noFiles); err != nil {
+		t.Fatalf("an export, two hosts: %v", err)
+	}
+}
+
+// A public suffix (com, co.uk, myshopify.com) is never a cookie's domain, in the value or in what a site sets, but as
+// the host's own (host-only).
+func TestAPublicSuffixIsNoCookiesDomain(t *testing.T) {
+	for _, tc := range []struct{ value, hosts, want string }{
+		{`[{"name":"sid","value":"fake-secret-value-0123","domain":".myshopify.com"}]`, "shop.myshopify.com:443",
+			"credential SITE: the cookie sid's domain (myshopify.com) is a public suffix: a cookie for every site under it is refused"},
+		{".co.uk\tTRUE\t/\tFALSE\t0\tsid\tfake-secret-value-0123", "www.example.co.uk:443",
+			"credential SITE: the cookie sid's domain (co.uk) is a public suffix: a cookie for every site under it is refused"},
+		{`{"cookies":[{"name":"sid","value":"fake-secret-value-0123","domain":".com","path":"/","expires":-1}]}`, "app.example.com:443",
+			"credential SITE: the cookie sid's domain (com) is a public suffix: a cookie for every site under it is refused"},
+	} {
+		_, err := SecretsFromEnv(envOf(map[string]string{"BYKE_BRIDGE_SECRETS": "SITE", "BYKE_BRIDGE_SECRET_SITE": tc.value,
+			"BYKE_BRIDGE_SECRET_SITE_TYPE": "cookies", "BYKE_BRIDGE_SECRET_SITE_HOSTS": tc.hosts}), noFiles)
+		if err == nil || err.Error() != tc.want {
+			t.Errorf("%s: %v", tc.hosts, err)
+		}
+	}
+	// A host-only cookie of a host that is a suffix itself, and a domain under a suffix, are fine; another site's
+	// cookie is left out whatever its domain.
+	j := jarOf(t, `[{"name":"a","value":"1","domain":"myshopify.com","hostOnly":true},
+		{"name":"b","value":"2","domain":".example.co.uk"}]`, "myshopify.com", "www.example.co.uk")
+	if describe(j.seed) != "a=1 myshopify.com / | b=2 .example.co.uk /" || j.leftOut != 0 {
+		t.Fatalf("seed: %s", describe(j.seed))
+	}
+	_, err := newCookieJar("SITE", "BYKE_BRIDGE_SECRET_SITE", `[{"name":"a","value":"1","domain":".example.com"},
+		{"name":"c","value":"3","domain":".co.uk"}]`, "", []string{"app.example.com"}, 1, cookieClock)
+	if err != nil {
+		t.Fatalf("a suffix cookie for another site is left out: %v", err)
+	}
+
+	// What a site sets.
+	j = jarOf(t, "shop.myshopify.com\tFALSE\t/\tFALSE\t0\tsid\t"+fakeSid+"\nwww.example.co.uk\tFALSE\t/\tFALSE\t0\tsid\t"+fakeSid+
+		"\nlocalhost\tFALSE\t/\tFALSE\t0\tsid\t"+fakeSid, "shop.myshopify.com", "www.example.co.uk", "localhost")
+	shop, uk := mustURL(t, "https://shop.myshopify.com/"), mustURL(t, "https://www.example.co.uk/")
+	for _, tc := range []struct {
+		u          *url.URL
+		line, why  string
+		hostOnlyAt string
+	}{
+		{shop, "a=fake-a-0123456789; Domain=myshopify.com", "its Domain (myshopify.com) is a public suffix: a cookie for every site under it is refused", ""},
+		{uk, "b=fake-b-0123456789; Domain=.co.uk", "its Domain (co.uk) is a public suffix: a cookie for every site under it is refused", ""},
+		{uk, "c=fake-c-0123456789; Domain=uk", "its Domain (uk) is a public suffix: a cookie for every site under it is refused", ""},
+		{uk, "d=fake-d-0123456789; Domain=example.co.uk", "", ""},
+		{shop, "e=fake-e-0123456789; Domain=shop.myshopify.com", "", ""},
+		{mustURL(t, "http://localhost:8080/"), "f=fake-f-0123456789; Domain=localhost", "", "localhost"},
+	} {
+		_, _, notes := j.update(tc.u, []string{tc.line}, cookieClock)
+		switch {
+		case tc.why != "" && (len(notes) != 1 || notes[0].why != tc.why):
+			t.Errorf("%s: %+v", tc.line, notes)
+		case tc.why == "" && notes != nil:
+			t.Errorf("%s: refused: %+v", tc.line, notes)
+		}
+	}
+	j.mu.Lock()
+	for _, c := range j.cookies {
+		if c.Name == "f" && (!c.HostOnly || c.Domain != "localhost") || c.Name == "d" && (c.HostOnly || c.Domain != "example.co.uk") {
+			t.Errorf("kept as: %+v", *c)
+		}
+	}
+	j.mu.Unlock()
+}
+
+// A jar file is a regular file of its own: never a symbolic link; one others could read is made 0600, and logged.
+func TestTheJarFileMustBeTheRelaysOwn(t *testing.T) {
+	dir := t.TempDir()
+	site := Secret{Name: "SITE", Type: "cookies", Value: "sid=" + fakeSid, Hosts: []string{"app.example.com:443"},
+		JarFile: filepath.Join(dir, "site.json")}
+	open := func() (*logBuf, error) {
+		lb := &logBuf{}
+		_, err := New(Config{StateDir: dir, Token: "t", Secrets: []Secret{site}, Log: slog.New(slog.NewJSONHandler(lb, nil))})
+		return lb, err
+	}
+	// A symbolic link, even to a good jar file.
+	target := filepath.Join(dir, "elsewhere.json")
+	site.JarFile = target
+	if _, err := open(); err != nil {
+		t.Fatal(err)
+	}
+	site.JarFile = filepath.Join(dir, "link.json")
+	if err := os.Symlink(target, site.JarFile); err != nil {
+		t.Skip("no symbolic links here:", err)
+	}
+	if _, err := open(); err == nil ||
+		err.Error() != "credential SITE: its jar file (BYKE_BRIDGE_SECRET_SITE_JAR_FILE) is a symbolic link: name the file itself" {
+		t.Fatalf("a symbolic link: %v", err)
+	}
+	// A directory.
+	site.JarFile = filepath.Join(dir, "a-dir")
+	_ = os.Mkdir(site.JarFile, 0o700)
+	if _, err := open(); err == nil || err.Error() != "credential SITE: its jar file (BYKE_BRIDGE_SECRET_SITE_JAR_FILE) is not a regular file" {
+		t.Fatalf("a directory: %v", err)
+	}
+	// Readable by others: made 0600, and said so.
+	site.JarFile = target
+	if err := os.Chmod(target, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logs, err := open()
+	st, _ := os.Stat(target)
+	if err != nil || st.Mode().Perm() != 0o600 || !strings.Contains(logs.String(), `"level":"WARN","msg":"a cookies credential's jar file `+
+		`was open to others","name":"SITE","jar_file":"`+target+`","fixed":"its mode was 0644 (others than its owner could read it): made 0600"`) {
+		t.Fatalf("a jar file others could read: %v %v %s", err, st.Mode(), logs.String())
+	}
+	if logs, _ := open(); strings.Contains(logs.String(), "open to others") {
+		t.Fatalf("a 0600 jar file is not reported: %s", logs.String())
+	}
 }

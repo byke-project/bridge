@@ -328,12 +328,12 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 	if err != nil {
 		return notSent("invalid_request", "the request can't be made: "+reason(err))
 	}
-	// callForms: the cookie values this call sends and its answer sets, scrubbed from that answer even if a call in
+	// callValues: the cookie values this call sends and its answer sets, scrubbed from that answer even if a call in
 	// parallel has replaced them in the jar by then.
-	var callForms []scrubForm
+	var callValues []scrubForm
 	for _, kv := range call.Headers {
 		v, ok, sent := r.fill(kv[1], u, now)
-		callForms = append(callForms, sent...)
+		callValues = append(callValues, sent...)
 		if ok {
 			req.Header.Add(kv[0], v)
 		}
@@ -374,7 +374,7 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 	for _, h := range held {
 		if h.jar != nil {
 			jarred = true
-			callForms = append(callForms, r.keepCookies(h, u, resp.Header.Values("Set-Cookie"), o.Call)...)
+			callValues = append(callValues, r.keepCookies(h, u, resp.Header.Values("Set-Cookie"), o.Call)...)
 		}
 	}
 	if resp.ContentLength > r.maxAnswer {
@@ -393,6 +393,7 @@ func (r *Relay) httpCall(o protocol.Open, call protocol.HTTPCall, body []byte) (
 	}
 
 	// The answer, every credential the relay holds scrubbed from it.
+	callForms := r.uncovered(callValues)
 	res.body = scrubWith(r.scrub(got), callForms)
 	res.answer = protocol.HTTPAnswer{Status: resp.StatusCode, Secrets: secrets}
 	keys := make([]string, 0, len(resp.Header))
@@ -444,8 +445,8 @@ var guardedHeaders = []string{"Accept-Encoding", "Range", "If-Range", "X-HTTP-Me
 	"X-Method-Override", "X-Original-URL", "X-Rewrite-URL"}
 
 // fill fills a header value's {{bridge.NAME}}: a token as it is, a cookies credential with its jar's cookies for u (a
-// Cookie header then tidied: ok false when nothing is left, and the header is not sent). sent are the scrub forms of
-// the cookie values it filled in.
+// Cookie header then tidied: ok false when nothing is left, and the header is not sent). sent are the cookie values
+// it filled in, by credential.
 func (r *Relay) fill(v string, u *url.URL, now time.Time) (out string, ok bool, sent []scrubForm) {
 	jarred := false
 	out = placeholder.ReplaceAllStringFunc(v, func(m string) string {
@@ -456,9 +457,7 @@ func (r *Relay) fill(v string, u *url.URL, now time.Time) (out string, ok bool, 
 		jarred = true
 		header, values := h.jar.header(u, now)
 		for _, value := range values {
-			for _, f := range scrubForms(value) {
-				sent = append(sent, scrubForm{f, h.Name})
-			}
+			sent = append(sent, scrubForm{value, h.Name})
 		}
 		return header
 	})
@@ -470,15 +469,15 @@ func (r *Relay) fill(v string, u *url.URL, now time.Time) (out string, ok bool, 
 }
 
 // keepCookies keeps what an answer from u set in h's jar, writes the jar file if it changed, and logs each cookie
-// refused (its name and why, never a value). It answers the scrub forms of every value the answer set: that answer
-// is scrubbed of them even if a call in parallel has replaced them in the jar since.
+// refused (its name and why, never a value). It answers every value the answer set (taken or not), by credential:
+// that answer is scrubbed of them even if a call in parallel has replaced them in the jar since.
 func (r *Relay) keepCookies(h *heldSecret, u *url.URL, lines []string, call string) []scrubForm {
-	changed, forms, notes := h.jar.update(u, lines, r.now())
+	changed, values, notes := h.jar.update(u, lines, r.now())
 	for _, n := range notes {
 		r.cfg.Log.Warn("cookie refused", "call", call, "credential", h.Name, "cookie", n.cookie, "host", requestHost(u), "why", n.why)
 	}
 	if changed {
-		if forms {
+		if values {
 			r.rebuildScrub()
 		}
 		if err := h.jar.save(); err != nil {
@@ -487,14 +486,28 @@ func (r *Relay) keepCookies(h *heldSecret, u *url.URL, lines []string, call stri
 	}
 	var set []scrubForm
 	for _, v := range setCookieValues(lines) {
-		for _, f := range scrubForms(v) {
-			set = append(set, scrubForm{f, h.Name})
-		}
+		set = append(set, scrubForm{v, h.Name})
 	}
 	return set
 }
 
-// scrubWith scrubs b of forms too (the cookie values a call sent and its answer set), longest first.
+// uncovered are the scrub forms of those of a call's cookie values (form: the value) the scrubber doesn't cover now:
+// none, unless a call in parallel changed the jar meanwhile.
+func (r *Relay) uncovered(values []scrubForm) []scrubForm {
+	s := r.scrubber.Load()
+	var out []scrubForm
+	for _, v := range values {
+		if s != nil && s.covered[v.form] {
+			continue
+		}
+		for _, f := range scrubForms(v.form) {
+			out = append(out, scrubForm{f, v.name})
+		}
+	}
+	return out
+}
+
+// scrubWith scrubs b of forms too (those of the cookie values a call sent and its answer set), longest first.
 func scrubWith(b []byte, forms []scrubForm) []byte {
 	if len(forms) == 0 {
 		return b
@@ -509,7 +522,7 @@ func scrubWith(b []byte, forms []scrubForm) []byte {
 }
 
 // scrub replaces every credential the relay holds, in every form it may take, with [bridge.NAME]: each form in turn,
-// longest first, or (past replacerFrom forms, as a big cookie jar has) in one pass that tries the longest first.
+// longest first, or (past replacerFrom forms) in one pass that tries the longest first.
 func (r *Relay) scrub(b []byte) []byte {
 	s := r.scrubber.Load()
 	if s == nil {
@@ -528,27 +541,43 @@ func (r *Relay) scrub(b []byte) []byte {
 
 type scrubForm struct{ form, name string }
 
-// scrubber is how answers are scrubbed now: every token credential's forms and every jar's as it is.
+// scrubber is how answers are scrubbed now: every token credential's forms and every jar's values' as they are.
 type scrubber struct {
 	forms    []scrubForm // longest first
 	replacer *strings.Replacer
+	// covered are the jars' values it scrubs (in every form).
+	covered map[string]bool
 }
 
-// replacerFrom is how many forms make one pass cheaper than a pass a form (a jar of many cookies).
+// replacerFrom is how many forms make one pass cheaper than a pass a form.
 const replacerFrom = 32
 
-// rebuildScrub sets the scrubber anew: at the start, and when a jar's values change.
+// rebuildScrub sets the scrubber anew: at the start, and when a jar's values change. Each value's forms are kept
+// while it is a value to scrub, so a jar's change costs only its new values' forms and the new scrubber.
 func (r *Relay) rebuildScrub() {
 	r.scrubMu.Lock()
 	defer r.scrubMu.Unlock()
 	forms := append([]scrubForm(nil), r.tokenForms...)
+	covered := map[string]bool{}
+	cache := map[string][]string{}
 	for _, h := range r.jars {
-		for _, f := range h.jar.scrubForms() {
-			forms = append(forms, scrubForm{f, h.Name})
+		for _, v := range h.jar.scrubValues() {
+			covered[v] = true
+			fs, ok := cache[v]
+			if !ok {
+				if fs, ok = r.formCache[v]; !ok {
+					fs = scrubForms(v)
+				}
+				cache[v] = fs
+			}
+			for _, f := range fs {
+				forms = append(forms, scrubForm{f, h.Name})
+			}
 		}
 	}
+	r.formCache = cache
 	sort.SliceStable(forms, func(i, j int) bool { return len(forms[i].form) > len(forms[j].form) })
-	s := &scrubber{forms: forms}
+	s := &scrubber{forms: forms, covered: covered}
 	if len(forms) > replacerFrom {
 		pairs := make([]string, 0, 2*len(forms))
 		for _, f := range forms {

@@ -130,9 +130,13 @@ relay its share.
 A refusal says why in plain words, for example `ERP_TOKEN is sent only to erp.internal:443`.
 
 **The answer.** The relay never follows a redirect: the redirect itself is the answer. Before any answer goes back,
-every copy of every credential the relay holds is replaced with `[bridge.NAME]` in its headers and body: the value,
-the token after its scheme (`Bearer …`), and their JSON- and URL-escaped forms. This way an endpoint that echoes its
-request, or returns what an earlier request stored, can't hand a credential back. To read the answer as written, the
+every copy of every credential the relay holds is replaced with `[bridge.NAME]` in its headers and body: the value and
+the token after its scheme (`Bearer …`), each as it is and as encoders write it: JSON (`\"`, `\/`, `\u` escapes in
+either case), URLs (`%XX` in either case), HTML (named, decimal and hex entities such as `&amp;`, `&#43;`, `&#x3D;`)
+and base64 (standard and URL-safe, padded or not, alone or inside a longer base64 text). A value with one or two kinds
+of punctuation is covered in every mix of an encoding's escapes; one with more, in each escape applied throughout and
+as common encoders write it. This way an endpoint that echoes its request, or returns what an earlier request stored,
+can't hand a credential back. To read the answer as written, the
 relay asks a credential's host for gzip itself and decodes it. An answer from such a host in an encoding the relay
 can't read isn't passed on. Request bodies may be up to 32 MiB, answers up to 64 MiB, and the timeout up to
 5 minutes.
@@ -176,10 +180,13 @@ file `_FILE` names:
 - a `cookies.txt` (the Netscape format, `#HttpOnly_` lines included), as "cookies.txt" extensions and curl write it;
 - a Playwright `storageState` file (`{"cookies": […]}`);
 - or the `Cookie` header of one of the site's requests, copied from the browser's developer tools (Network tab):
-  `name=value; name2=value2`, with or without `Cookie:`. These become cookies of each `_HOSTS` host, for every path.
+  `name=value; name2=value2`, with or without `Cookie:`. It says nothing of where its cookies belong, so `_HOSTS`
+  must name exactly one host for it: they become that host's cookies, for every path. For several hosts, use one of
+  the forms above, which carry each cookie's domain.
 
 Cookies for sites that aren't among `_HOSTS` are left out (the log at start says how many). The relay doesn't start
-when it can't read the value, when none of its cookies is for `_HOSTS`, or when there are more than 300 for them.
+when it can't read the value, when none of its cookies is for `_HOSTS`, when there are more than 300 for them, or when
+one of them is for a whole public suffix (such as `.co.uk` or `.myshopify.com`).
 
 **What the relay does with them.**
 
@@ -190,20 +197,23 @@ when it can't read the value, when none of its cookies is for `_HOSTS`, or when 
   `Cookie` only.
 - When the site answers a request that used the credential with `Set-Cookie` (a refreshed session, a new cookie, a
   sign-out), the relay updates its jar as a browser does, `Max-Age`, `Expires` and deletions included. It refuses a
-  cookie whose `Domain` isn't the request's host or a domain above it, a `Secure` cookie over plain http, a cookie over
+  cookie whose `Domain` isn't the request's host or a domain above it, or is a public suffix (`com`, `co.uk`,
+  `myshopify.com`: the Public Suffix List's, private ones included), a `Secure` cookie over plain http, a cookie over
   4 KB, and a `__Host-` or `__Secure-` cookie that breaks its rules. Each refusal is written to its log with the
   cookie's name, never its value. A cookie with no expiry is kept until the site replaces or deletes it.
 - The answer to such a request never carries `Set-Cookie`, so byke never sees a refreshed value. Every value of 8
   characters or more that the jar holds now, has let go since the relay started (the last 300), or was in the
-  credential's value is replaced with `[bridge.NAME]` in every answer, as for any credential. Shorter values (a
-  language, a flag) are not, so as not to mangle answers.
+  credential's value is replaced with `[bridge.NAME]` in every answer, in every form listed above for any
+  credential. Shorter values (a language, a flag) are not, so as not to mangle answers.
 - At most 300 cookies per credential (past that, the least recently used goes) and 4 KB each (name and value).
   Requests in parallel share the jar.
 - The hosts, paths, requests a minute, certificate authority and no-redirect rules above apply as for any credential.
 
 **Keeping the session.** With `_JAR_FILE`, the jar is kept across restarts: written whole after each change (mode
-0600, renamed into place). Put it on the state volume. At start the relay reads it, unless the credential's value has
-changed since it was written: then it starts again from the new value. So when the site signs you out, sign in again,
+0600, renamed into place). Put it on the state volume. It must be a regular file: the relay doesn't start when it is
+a symbolic link or anything else. If others than its owner can read or write it, the relay makes it 0600 at start and
+logs that. At start the relay reads it, unless the credential's value has changed since it was written: then it
+starts again from the new value. So when the site signs you out, sign in again,
 export fresh cookies, replace the value and restart the relay. Without `_JAR_FILE`, every start begins from the value.
 
 **What it doesn't cover.**
