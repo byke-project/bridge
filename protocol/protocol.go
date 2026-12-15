@@ -68,6 +68,10 @@ type Relay struct {
 type SecretInfo struct {
 	// Name is what a call names it by: {{bridge.NAME}}.
 	Name string `json:"name"`
+	// Type is "cookies" for a cookie jar (since v0.4.0): {{bridge.NAME}} in a Cookie header is filled with the cookies
+	// that match the request, and the cookies its hosts set are kept by the relay, never passed back. "": a token,
+	// filled in as it is.
+	Type string `json:"type,omitempty"`
 	// Hosts are the only places it is ever sent to, as written: host:port (https only) or http://host:port.
 	Hosts []string `json:"hosts"`
 	// Headers are the only header names it is filled into (case-insensitive).
@@ -224,7 +228,8 @@ type HTTPCall struct {
 // model_not_allowed, token_cap; invalid_request for a call that can't be made, too_large for a body over MaxHTTPBody;
 // Error says why in plain words) and no request was sent. Code unreachable / timeout / too_large: the request failed
 // on the way; encoded_answer: an answer from a credential's host came in an encoding the relay can't read to scrub,
-// so it was not passed on. Every credential value the relay holds is replaced by [bridge.NAME] in every answer.
+// so it was not passed on. Every credential value the relay holds is replaced by [bridge.NAME] in every answer. The
+// answer to a call that used a cookies credential carries no Set-Cookie (since v0.4.0): the relay keeps those.
 type HTTPAnswer struct {
 	Status     int         `json:"status,omitempty"`
 	Headers    [][2]string `json:"headers,omitempty"`
