@@ -154,15 +154,19 @@ func readCookies(value string, hosts []string) (list []cookie, bare bool, err er
 	case v == "":
 		return nil, false, errors.New("it is empty")
 	case v[0] == '[':
-		var list []exportedCookie
-		if err := json.Unmarshal([]byte(v), &list); err != nil {
+		var raws []json.RawMessage
+		if err := json.Unmarshal([]byte(v), &raws); err != nil {
 			return nil, false, jsonProblem("a JSON array of cookies", err)
+		}
+		list, err := decodeExported(raws)
+		if err != nil {
+			return nil, false, err
 		}
 		cs, err := fromExported(list)
 		return cs, false, err
 	case v[0] == '{':
 		var state struct {
-			Cookies *[]exportedCookie `json:"cookies"`
+			Cookies *[]json.RawMessage `json:"cookies"`
 		}
 		if err := json.Unmarshal([]byte(v), &state); err != nil {
 			return nil, false, jsonProblem("a storageState", err)
@@ -170,7 +174,11 @@ func readCookies(value string, hosts []string) (list []cookie, bare bool, err er
 		if state.Cookies == nil {
 			return nil, false, errors.New(`it is a JSON object without "cookies" (a Playwright storageState has them)`)
 		}
-		cs, err := fromExported(*state.Cookies)
+		list, err := decodeExported(*state.Cookies)
+		if err != nil {
+			return nil, false, err
+		}
+		cs, err := fromExported(list)
 		return cs, false, err
 	case v[0] == '#' || strings.Contains(v, "\t"):
 		cs, err := fromNetscape(v)
@@ -188,18 +196,29 @@ func jsonProblem(what string, err error) error {
 	switch {
 	case errors.As(err, &syntax):
 		return fmt.Errorf("it is not valid JSON (at byte %d)", syntax.Offset)
-	case errors.As(err, &typ) && typ.Field != "":
-		// Field is a path: [cookies.]<index>.<field>.
-		f := strings.Split(strings.TrimPrefix(typ.Field, "cookies."), ".")
-		if n, err := strconv.Atoi(f[0]); err == nil && len(f) > 1 {
-			return fmt.Errorf("cookie #%d's %s is not a %s", n+1, strings.Join(f[1:], "."), typ.Type)
-		}
-		return fmt.Errorf("its %s is not a %s", typ.Field, typ.Type)
+	case errors.As(err, &typ) && typ.Field == "cookies":
+		return errors.New("its cookies is not a list")
 	case errors.As(err, &typ):
 		return fmt.Errorf("it is JSON, but not %s", what)
 	default:
 		return fmt.Errorf("it is not %s", what)
 	}
+}
+
+// decodeExported reads each cookie of an export on its own, so a problem names its cookie by number: the index a
+// type error's Field carries differs between Go versions (1.27 writes it, 1.26 does not).
+func decodeExported(raws []json.RawMessage) ([]exportedCookie, error) {
+	list := make([]exportedCookie, len(raws))
+	for i, raw := range raws {
+		if err := json.Unmarshal(raw, &list[i]); err != nil {
+			var typ *json.UnmarshalTypeError
+			if errors.As(err, &typ) && typ.Field != "" {
+				return nil, fmt.Errorf("cookie #%d's %s is not a %s", i+1, typ.Field, typ.Type)
+			}
+			return nil, fmt.Errorf("cookie #%d is not a JSON object", i+1)
+		}
+	}
+	return list, nil
 }
 
 func fromExported(list []exportedCookie) ([]cookie, error) {
